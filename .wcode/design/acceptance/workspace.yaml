@@ -3,7 +3,9 @@ id: AC-WORKSPACE-001
 title: Workspace coding primitives remain transactional and guarded
 statement: >-
   Workspace primitives remain transactional; a selected parent can authorize canonical non-symlink child subspaces
-  idempotently and overlapping configured roots are accepted. The permissive default executes run_command without an
+  idempotently and overlapping configured roots are accepted. Discovery aliases for an already registered canonical
+  root reuse its original Workspace ID and stored authorization identity instead of adding another registration.
+  Both explicit selection and background discovery preserve this identity. The permissive default executes run_command without an
   additional CommandAccess or command-scoped RiskyExecution grant, including otherwise-valid unknown tools and explicit shell
   invocation. Explicitly revoked command access is recorded without blocking the permissive default; startup no-exec is
   accepted for compatibility. Bounded command profiles retain direct argv execution, consequence checks and Git hardening. Every
@@ -75,6 +77,8 @@ statement: >-
   Common Just/Make/Task launch names and a unique Dart bin entry may be surfaced only from bounded declarations. A Docker
   Compose launch hint is exposed only for one bounded manifest with no host interpolation, custom top-level project name, build/host-mount/privilege/API-socket/lifecycle-hook/external-resource surface, loopback-only published ports, and an attached `up --no-build --pull never` command subject to the current execution policy, read-only classification and applicable sandbox guards. The Compose profile includes a non-automatic bounded status probe that returns only service/state/reported-health/exit-code fields; generic `compose ps` rendering remains blocked so container command text cannot leak through inspection. Reported Health may be empty and must then remain unknown rather than being promoted to healthy. Every discovered profile also reports a bounded bare-program PATH presence preflight without executing it; `false` is a stop rather than permission to guess/substitute a runner, while `true` does not claim plugin/subcommand readiness. Exact launch-only Agent Context requests may route directly to workspace_info then run_command without source indexing; any chosen launch still goes through the existing command policy and supervised task-mode boundary.
 verification:
+  - {kind: test, path: tests/unit/workspace/dynamic_registry.rs, symbol: dynamic_selection_reuses_a_configured_canonical_root_and_authorization}
+  - {kind: test, path: tests/unit/workspace/dynamic_registry.rs, symbol: dynamic_refresh_does_not_duplicate_a_configured_canonical_root}
   - {kind: test, path: tests/unit/runtime/harness/verification_turn_native.rs, symbol: verification_phase_cold_sibling_survives_external_cargo_wait_cap}
   - {kind: test, path: tests/unit/runtime/harness/verification_turn_native.rs, symbol: verification_phase_real_cargo_siblings_wait_outside_tool_capacity}
   - {kind: test, path: tests/unit/runtime/harness/verification_turn.rs, symbol: verification_phase_writer_waits_before_tool_admission_or_command_deadline}

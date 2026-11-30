@@ -124,9 +124,12 @@ impl Workspaces {
 
     pub fn select(&self, id: Option<&str>) -> Result<(String, Workspace)> {
         let requested = id.unwrap_or(&self.default_id).trim_matches('/');
-        if id.is_some() {
-            self.refresh_requested_subspace(requested)?;
-        }
+        let canonical = if id.is_some() {
+            self.refresh_requested_subspace(requested)?
+        } else {
+            None
+        };
+        let requested = canonical.as_deref().unwrap_or(requested);
         let roots = self.roots.read().expect("workspace registry lock poisoned");
         if let Some(root) = roots.iter().find(|root| root.id == requested) {
             return Ok((root.id.clone(), root.workspace.clone()));

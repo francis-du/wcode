@@ -738,12 +738,25 @@
 - schema_version: 1
   id: AC-RECONCILE-001
   title: Reconciliation execution enforces dependencies and system gates
-  statement: Durable reconciliation claiming retry and completion follow dependency order, Verification/HumanApproval gates remain system-evidence controlled, and deterministically auditable structural change intents must be re-checked against current repository state before convergence is reported.
+  statement: >-
+    Durable reconciliation claiming retry and completion follow dependency order, Verification/HumanApproval gates
+    remain system-evidence controlled, and deterministically auditable structural change intents must be re-checked
+    against current repository state before convergence is reported. Snapshot admission and pruning are serialized
+    across plans within a Workspace runtime. Publication exposes only complete snapshots. Retention preserves
+    unfinished, retained and currently referenced plans, reclaims completed unreferenced snapshots when needed,
+    and rejects new plans at capacity without losing progress. Existing plans in legacy stores above capacity can
+    still advance without growing the store.
   verification:
     - kind: test
       path: tests/unit/reconciliation/mod.rs
       symbol: execution_enforces_dependencies_retries_and_system_evidence_gates
     - {kind: test, path: tests/unit/runtime/harness/proof.rs, symbol: reconciliation_and_verification_bind_identical_required_checks}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: distinct_unfinished_plans_reject_the_1025th_without_losing_progress}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: completed_orphans_are_reclaimed_but_retained_plans_keep_their_result}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: concurrent_new_plans_share_the_last_capacity_slot}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: an_existing_over_capacity_store_can_finish_work_without_growing}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: current_execution_reference_survives_after_its_plan_file_is_pruned}
+    - {kind: test, path: tests/unit/reconciliation/execution.rs, symbol: failed_pruning_rolls_back_publication_without_a_partial_snapshot}
     - kind: test
       path: tests/unit/intelligence/intent_audit.rs
       symbol: core_policy_intent_audit_blocks_false_convergence_until_structure_changes

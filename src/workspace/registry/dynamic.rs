@@ -4,7 +4,7 @@ pub(super) const DYNAMIC_SUBSPACE_SCAN_DEPTH: usize = 3;
 pub(super) const MAX_DYNAMIC_SUBSPACE_SCAN_ENTRIES: usize = 20_000;
 
 impl Workspaces {
-    pub(super) fn refresh_requested_subspace(&self, requested: &str) -> Result<()> {
+    pub(super) fn refresh_requested_subspace(&self, requested: &str) -> Result<Option<String>> {
         let candidate_ids = if requested == self.default_id
             || requested.starts_with(&format!("{}/", self.default_id))
         {
@@ -18,12 +18,13 @@ impl Workspaces {
 
         let selected = {
             let roots = self.roots.read().expect("workspace registry lock poisoned");
-            if candidate_ids.iter().any(|candidate_id| {
+            if let Some(id) = candidate_ids.iter().find_map(|candidate_id| {
                 roots
                     .iter()
-                    .any(|entry| entry.id == *candidate_id && entry.parent_id.is_none())
+                    .find(|entry| entry.id == *candidate_id && entry.parent_id.is_none())
+                    .map(|entry| entry.id.clone())
             }) {
-                return Ok(());
+                return Ok(Some(id));
             }
             candidate_ids.into_iter().find_map(|candidate_id| {
                 let parent = roots
@@ -56,10 +57,10 @@ impl Workspaces {
 
         let Some((candidate_id, parent_id, parent, relative, explicitly_authorized)) = selected
         else {
-            return Ok(());
+            return Ok(None);
         };
         if explicitly_authorized {
-            return Ok(());
+            return Ok(Some(candidate_id));
         }
 
         let candidate = parent.root().join(&relative);
@@ -67,7 +68,7 @@ impl Workspaces {
         let markers = current_subspace_markers(&candidate);
         if !candidate.is_dir() || markers.is_empty() {
             self.remove_discovered_workspace(&candidate_id);
-            return Ok(());
+            return Ok(None);
         }
 
         let security = self.effective_security();
@@ -81,17 +82,27 @@ impl Workspaces {
             self.authorization.clone(),
         )?;
         if workspace.root() == parent.root() || !workspace.root().starts_with(parent.root()) {
-            return Ok(());
+            return Ok(None);
         }
-        workspace.set_authorization_workspace_id(&candidate_id);
 
         let mut roots = self
             .roots
             .write()
             .expect("workspace registry lock poisoned");
+        // A different spelling or parent handle must reuse the registered
+        // canonical root and its authorization identity.
+        if let Some(existing) = roots
+            .iter()
+            .find(|entry| entry.workspace.root() == workspace.root())
+        {
+            if existing.id != candidate_id {
+                return Ok(Some(existing.id.clone()));
+            }
+        }
+        workspace.set_authorization_workspace_id(&candidate_id);
         if let Some(existing) = roots.iter_mut().find(|entry| entry.id == candidate_id) {
             if existing.markers.contains(&"authorized") {
-                return Ok(());
+                return Ok(Some(existing.id.clone()));
             }
             if existing.workspace.root() != workspace.root() {
                 self.authorization.revoke_workspace(&candidate_id);
@@ -99,17 +110,18 @@ impl Workspaces {
             }
             existing.markers = markers;
             existing.parent_id = Some(parent_id);
-            return Ok(());
+            return Ok(Some(existing.id.clone()));
         }
         if roots.len() < MAX_WORKSPACES {
             roots.push(WorkspaceRoot {
-                id: candidate_id,
+                id: candidate_id.clone(),
                 workspace,
                 parent_id: Some(parent_id),
                 markers,
             });
+            return Ok(Some(candidate_id));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn refresh_dynamic_subspaces(&self) {
@@ -141,12 +153,18 @@ impl Workspaces {
                 ) else {
                     continue;
                 };
-                workspace.set_authorization_workspace_id(&id);
-
                 let mut roots = self
                     .roots
                     .write()
                     .expect("workspace registry lock poisoned");
+                if roots
+                    .iter()
+                    .find(|entry| entry.workspace.root() == workspace.root())
+                    .is_some_and(|entry| entry.id != id)
+                {
+                    continue;
+                }
+                workspace.set_authorization_workspace_id(&id);
                 if let Some(existing) = roots.iter_mut().find(|entry| entry.id == id) {
                     if existing.parent_id.is_some() && !existing.markers.contains(&"authorized") {
                         if existing.workspace.root() != workspace.root() {

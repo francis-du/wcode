@@ -4,6 +4,7 @@
   responsibilities:
     - keep model-facing filesystem operations inside configured roots
     - reject symlink aliases and stale writes at trust boundaries
+    - reuse one canonical workspace identity and its existing authorization state across discovery aliases
   constraints:
     - CONSTRAINT-ROOT-ISOLATION
     - CONSTRAINT-SYMLINK-REJECTION
@@ -21,6 +22,10 @@
     - kind: symbol
       path: src/workspace/change_view.rs
       symbol: Workspace::change_view
+    - kind: file
+      path: src/workspace/registry.rs
+    - kind: file
+      path: src/workspace/registry/dynamic.rs
 
 - schema_version: 1
   id: component:command-execution
@@ -669,6 +674,7 @@
     - enforce dependency-ready task claiming and bounded retries across reconciliation runs
     - keep Verification and HumanApproval as system evidence gates rather than model-claimable tasks
     - persist resumable convergence state across runtime restarts
+    - compare durable writer ownership by canonical workspace root while retaining exact owner, plan, task and executor bindings
   constraints:
     - CONSTRAINT-SAFE-RECONCILIATION
     - CONSTRAINT-RECONCILIATION-BOUNDED
@@ -685,6 +691,8 @@
     - kind: symbol
       path: src/reconciliation/execution_store.rs
       symbol: persist
+    - kind: file
+      path: src/integrations/mcp/writer_recovery.rs
 
 - schema_version: 1
   id: component:documentation-governance
