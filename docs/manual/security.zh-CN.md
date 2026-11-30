@@ -39,7 +39,7 @@ OS 强沙箱对按调用选择沙箱的调用方仍然可用。当没有可用�
 
 开发 Catalog 覆盖 22 个已索引语言的代表性原生与生态工具，包括 `gh`、`just`、`task`、`uv`、`ruff`、`biome`、`deno`、`docker`、`kubectl`、`terraform`、`fd`、`jq`、`cmake`、`ninja`、`dotnet`、`mvn`、`gradle`、`swift`、`zig`、`pre-commit` 与 `act`；选择加固的嵌入式使用方仍可获得逐族命令策略。Rust Verification 可以使用已安装的 `cargo-nextest`，并保留 `cargo test` 作为兼容回退。保留的检查是路径/参数包含和畸形输入拒绝，不是策略审批。
 
-Git 保留其有界生命周期加固，防止仓库控制的 Hook、Helper、凭据和配置注入。命令准入不提供凭据，也不保证远程传输成功；它不构成用户的发布授权、HumanApproval 决定或合并/部署验收，这些仍有独立的意图、证据与集成边界。
+Git 保留其有界生命周期加固，防止仓库控制的 Hook、Helper、凭据和配置注入。命令准入不提供凭据，也不保证远程传输成功；它不构成用户的发布授权、HumanApproval 决定或合并/部署验收，这些仍有独立的意图、证据与集成边界。HTTPS Git 命令不会继承凭据助手或 AskPass，也不会交互式询问凭据。若远端需要认证，可使用操作者配置的 SSH 远端及受支持的命令，或在本地运行已授权的 Git 操作；不要把凭据放进工具参数。
 
 GitHub CLI 保留其参数与凭据处理。一个命令形态获准执行，不等于人工决定、发布或部署已获批准。
 

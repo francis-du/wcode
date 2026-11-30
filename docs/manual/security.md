@@ -97,7 +97,10 @@ helpers, credentials and config injection. Command admission does not supply
 credentials or guarantee a working remote transport. It also does not constitute
 user authorization to publish, a HumanApproval decision, or acceptance for
 merge/deployment; those retain their own intent, evidence and integration
-boundaries.
+boundaries. HTTPS Git operations do not inherit credential helpers, AskPass, or
+interactive prompts. For an authenticated remote, use an operator-configured SSH
+remote with a supported command, or run the authorized Git operation locally.
+Do not pass credentials as tool arguments.
 
 GitHub CLI keeps its argument and credential handling. A permitted command shape
 does not approve a human decision, publication or deployment.
