@@ -193,12 +193,55 @@ pub struct GraphImportEdge {
     pub kind: EdgeKind,
 }
 
+/// Coverage belongs to one bounded provider snapshot, never to the whole repo
+/// merely because the provider initialized successfully. Missing legacy metadata
+/// remains unknown rather than being deserialized as complete.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphProviderCoverage {
+    pub scope: String,
+    pub input_fingerprint: String,
+    /// Unselected source bodies are tracked by metadata; recognized project
+    /// configurations are also content-hashed within the normal read limits.
+    pub input_fingerprint_basis: String,
+    pub configuration_fingerprint: String,
+    pub configuration_files_hashed: usize,
+    pub dependency_fingerprint: String,
+    pub input_files: usize,
+    pub input_scan_truncated: bool,
+    pub files_discovered: usize,
+    pub files_selected: usize,
+    pub files_indexed: usize,
+    pub files_failed: usize,
+    pub document_symbol_queries_failed: usize,
+    pub call_hierarchy: bool,
+    pub call_candidates: usize,
+    pub call_queries: usize,
+    pub call_queries_failed: usize,
+    pub call_prepare_queries_failed: usize,
+    pub call_outgoing_queries_failed: usize,
+    pub implementation_resolution: bool,
+    pub implementation_candidates: usize,
+    pub implementation_queries: usize,
+    pub implementation_queries_failed: usize,
+    pub relation_targets_excluded: usize,
+    pub relation_targets_failed: usize,
+    pub truncated: bool,
+    pub truncation_reasons: Vec<String>,
+    pub unsupported: Vec<String>,
+    pub failures: Vec<GraphBuildFailure>,
+    pub failures_omitted: usize,
+    pub complete: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphProviderImport {
     pub provider: String,
     pub precision: GraphPrecision,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<GraphProviderCoverage>,
     #[serde(default)]
     pub nodes: Vec<GraphImportNode>,
     #[serde(default)]
@@ -213,6 +256,25 @@ impl GraphProviderImport {
             revision: self.revision.clone(),
         };
         validate_provenance(&provenance)?;
+        if let Some(coverage) = &self.coverage {
+            if coverage.scope.is_empty()
+                || coverage.scope.len() > 1_024
+                || coverage.scope.chars().any(char::is_control)
+                || coverage.input_fingerprint.len() > 256
+                || coverage.input_fingerprint_basis.len() > 128
+                || coverage.configuration_fingerprint.len() > 256
+                || coverage.dependency_fingerprint.len() > 256
+                || coverage.truncation_reasons.len() > 32
+                || coverage.unsupported.len() > 32
+                || coverage.failures.len() > 64
+                || coverage
+                    .failures
+                    .iter()
+                    .any(|failure| failure.path.len() > 1_024 || failure.error.len() > 256)
+            {
+                return Err(GraphError::InvalidProviderImport);
+            }
+        }
         if matches!(
             self.precision,
             GraphPrecision::Declared | GraphPrecision::Syntax | GraphPrecision::Mixed
@@ -273,6 +335,10 @@ pub struct SoftwareGraphSnapshot {
     pub truncated: bool,
     pub node_count: usize,
     pub edge_count: usize,
+    /// Coverage of each provider actually overlaid on this graph. A legacy
+    /// import without coverage remains explicitly unknown instead of complete.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_coverage: BTreeMap<String, Option<GraphProviderCoverage>>,
     /// Source-scan counts before the Design and provider overlays are applied.
     /// Present only on a composite snapshot, so a caller that asked for a small
     /// graph can see how much of `node_count` the overlays added rather than

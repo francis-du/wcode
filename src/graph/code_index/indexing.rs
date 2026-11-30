@@ -1,8 +1,9 @@
+use super::imports::{extract_exports, extract_imports};
 use super::symbols::{
     assign_containers, contains_case_insensitive, inclusive_end_line, line_excerpt,
     matching_symbols, matching_symbols_many, node_range, normalize_symbol_kind, path_symbol_score,
     prune_ast_cache, prune_ast_cache_to, prune_file_cache, remove_file_record, semantic_extent,
-    symbol_id, symbol_query_leaf, syntactic_container_hint,
+    symbol_id, symbol_query_leaf, syntactic_container_hint, syntax_reference_path,
 };
 use super::*;
 
@@ -262,6 +263,11 @@ impl CodeIndex {
                 continue;
             };
             let name = name.trim();
+            let name = if config.id == LanguageId::Php && !is_definition && kind == "call" {
+                name.rsplit('\\').next().unwrap_or(name)
+            } else {
+                name
+            };
             if name.is_empty() {
                 continue;
             }
@@ -303,6 +309,14 @@ impl CodeIndex {
                     extent_node.end_position(),
                 ),
                 container_hint,
+                static_call: config.id == LanguageId::Php
+                    && !is_definition
+                    && tag_node.kind() == "scoped_call_expression",
+                reference_path: (!is_definition)
+                    .then(|| {
+                        syntax_reference_path(config.id, tag_node, name_node, content, raw_kind)
+                    })
+                    .flatten(),
             };
             let key = (name_bytes.start, name_bytes.end, is_definition);
             match candidates.get(&key) {
@@ -338,6 +352,19 @@ impl CodeIndex {
         let source_bytes = source.content.len();
         let line_count = source.content.lines().count();
         let generated_source = crate::conventions::generated_source(&source.path, &source.content);
+        let package = if config.id == LanguageId::Go {
+            let mut cursor = tree.root_node().walk();
+            let package = tree
+                .root_node()
+                .named_children(&mut cursor)
+                .find(|node| node.kind() == "package_clause")
+                .and_then(|node| node.named_child(0))
+                .and_then(|node| source.content.get(node.byte_range()))
+                .map(str::to_owned);
+            package
+        } else {
+            None
+        };
 
         Ok(ParsedFile {
             record: FileRecord {
@@ -345,6 +372,9 @@ impl CodeIndex {
                 stamp: source.stamp,
                 sha256: source.sha256,
                 language: config.id,
+                package,
+                imports: extract_imports(config.id, tree.root_node(), &source.content),
+                exports: extract_exports(config.id, tree.root_node(), &source.content),
                 source_bytes,
                 line_count,
                 generated_source,

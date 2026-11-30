@@ -17,6 +17,9 @@ pub(super) fn build_language_configs() -> Result<Arc<LanguageConfigs>> {
         RUST_CALLS_QUERY,
         RUST_IMPORTS_QUERY
     );
+    // PHP's upstream tags are not a complete call query. Prefer the actual
+    // callee captures before any broader upstream reference patterns.
+    let php_tags = format!("{}\n{}", PHP_CALLS_QUERY, tree_sitter_php::TAGS_QUERY);
     let ocaml_interface_tags = format!(
         "{}\n{}",
         tree_sitter_ocaml::TAGS_QUERY,
@@ -88,7 +91,7 @@ pub(super) fn build_language_configs() -> Result<Arc<LanguageConfigs>> {
         LanguageConfig::new(
             LanguageId::Php,
             tree_sitter_php::LANGUAGE_PHP.into(),
-            tree_sitter_php::TAGS_QUERY,
+            &php_tags,
         )?,
         LanguageConfig::new(
             LanguageId::Python,

@@ -88,7 +88,12 @@ fn engineering_fitness_tight_one_k_caller_pair_is_edit_ready() {
         ("src/dispatch.rs", "dispatch_message", "parse_message()"),
     ] {
         let source = format!("pub fn {name}() -> bool {{\n    {body}\n}}\n");
-        case.files.insert(path.into(), source.clone());
+        let file_source = if path == "src/dispatch.rs" {
+            format!("use crate::parser::parse_message;\n{source}")
+        } else {
+            source.clone()
+        };
+        case.files.insert(path.into(), file_source);
         case.required.push(Gold {
             identity: Identity::new(path, name),
             fragment: source,

@@ -74,12 +74,12 @@ fn repo_map_relation_queries_preserve_cross_directory_recall() {
     .unwrap();
     fs::write(
         root.path().join("src/adapter/caller.rs"),
-        "pub fn invoke_target() -> usize {\n    target_feature()\n}\n",
+        "use crate::domain::target::target_feature;\npub fn invoke_target() -> usize {\n    target_feature()\n}\n",
     )
     .unwrap();
     fs::write(
         root.path().join("tests/contract.rs"),
-        "#[test]\nfn validates_contract() {\n    let value = target_feature();\n    assert_eq!(value, 7);\n}\n",
+        "use crate::domain::target::target_feature;\n#[test]\nfn validates_contract() {\n    let value = target_feature();\n    assert_eq!(value, 7);\n}\n",
     )
     .unwrap();
     let workspace = Workspace::new(root.path(), true, false).unwrap();
@@ -198,7 +198,7 @@ fn repo_map_localization_and_relationship_costs_stay_separate() {
     .unwrap();
     fs::write(
         root.path().join("src/adapter/caller.rs"),
-        "pub fn invoke_target() -> usize {\n    target_feature()\n}\n",
+        "use crate::domain::target::target_feature;\npub fn invoke_target() -> usize {\n    target_feature()\n}\n",
     )
     .unwrap();
     for index in 0..500 {
@@ -300,7 +300,7 @@ fn relationship_queries_recover_callers_beyond_the_base_repo_map_file_cap() {
     .unwrap();
     fs::write(
         root.path().join("src/adapter/caller.rs"),
-        "pub fn invoke_target() -> usize { target_feature() }\n",
+        "use crate::z_domain::target::target_feature;\npub fn invoke_target() -> usize { target_feature() }\n",
     )
     .unwrap();
     let workspace = Workspace::new(root.path(), true, false).unwrap();
@@ -399,7 +399,7 @@ fn relationship_augmentation_keeps_partial_coverage_explicit() {
         fs::write(
             root.path()
                 .join(format!("src/a_callers/caller_{index:03}.rs")),
-            format!("pub fn caller_{index:03}() -> usize {{\n    target_feature()\n}}\n"),
+            format!("use crate::z_domain::target::target_feature;\npub fn caller_{index:03}() -> usize {{\n    target_feature()\n}}\n"),
         )
         .unwrap();
     }
@@ -458,7 +458,7 @@ fn code_to_test_recovers_tests_beyond_the_base_file_cap() {
     .unwrap();
     fs::write(
         root.path().join("tests/contract.rs"),
-        "#[test]\nfn validates_contract() {\n    assert_eq!(target_feature(), 7);\n}\n",
+        "use crate::z_domain::target::target_feature;\n#[test]\nfn validates_contract() {\n    assert_eq!(target_feature(), 7);\n}\n",
     )
     .unwrap();
     let workspace = Workspace::new(root.path(), true, false).unwrap();

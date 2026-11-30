@@ -36,7 +36,7 @@ fn graph_budget_reserves_priority_across_files() {
         .unwrap();
         fs::write(
             root.path().join("caller.rs"),
-            "pub fn invokes_both() -> usize {\n    first_target() + second_target()\n}\n",
+            "use first::first_target;\nuse second::second_target;\npub fn invokes_both() -> usize {\n    first_target() + second_target()\n}\n",
         )
         .unwrap();
         let workspace = Workspace::new(root.path(), false, false).unwrap();

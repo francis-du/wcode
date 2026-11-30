@@ -50,6 +50,20 @@ const RUST_CALLS_QUERY: &str = r#"
     name: (identifier) @name)) @reference.call
 "#;
 
+const PHP_CALLS_QUERY: &str = r#"
+(function_call_expression
+  function: (_) @name) @reference.call
+
+(scoped_call_expression
+  name: (_) @name) @reference.call
+
+(member_call_expression
+  name: (_) @name) @reference.call
+
+(nullsafe_member_call_expression
+  name: (_) @name) @reference.call
+"#;
+
 const RUST_IMPORTS_QUERY: &str = r#"
 (use_declaration
   argument: (scoped_identifier
@@ -300,11 +314,21 @@ struct FileRecord {
     stamp: SourceStamp,
     sha256: String,
     language: LanguageId,
+    package: Option<String>,
+    imports: Vec<SyntaxImport>,
+    exports: HashMap<String, String>,
     source_bytes: usize,
     line_count: usize,
     generated_source: bool,
     parse_errors: bool,
     symbols: Vec<CodeSymbol>,
+}
+
+struct SyntaxImport {
+    source: String,
+    name: Option<String>,
+    alias: Option<String>,
+    scope: (usize, usize),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -340,6 +364,10 @@ struct CodeSymbol {
     body_end_line: usize,
     #[serde(skip)]
     container_hint: Option<String>,
+    #[serde(skip)]
+    reference_path: Option<String>,
+    #[serde(skip)]
+    static_call: bool,
 }
 
 struct ParsedFile {
@@ -381,6 +409,7 @@ mod api;
 mod context;
 #[path = "graph.rs"]
 mod graph_build;
+mod imports;
 mod indexing;
 mod symbols;
 

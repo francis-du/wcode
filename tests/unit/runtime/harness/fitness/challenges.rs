@@ -62,7 +62,7 @@ fn engineering_fitness_challenge_warm_preserves_delivered_bodies() {
 fn network_case(callers: usize) -> Case {
     let source = "pub fn decode_header() -> usize {\n    7\n}\npub fn parse_frame() -> usize {\n    decode_header()\n}\n";
     let mut files = BTreeMap::from([("src/protocol.rs".into(), source.into())]);
-    let mut client_source = String::new();
+    let mut client_source = String::from("use crate::protocol::parse_frame;\n");
     for index in 0..callers {
         client_source.push_str(&format!(
             "pub fn ingress_{index}() -> usize {{\n    parse_frame()\n}}\n"

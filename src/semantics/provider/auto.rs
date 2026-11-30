@@ -8,6 +8,12 @@ const AUTO_CONFIGURATION_PATHS: &[&str] = &[
     "rust-toolchain",
     ".cargo/config.toml",
     ".cargo/config",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    "composer.json",
+    "composer.lock",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +36,8 @@ pub(crate) fn state(workspace: &Workspace, max_files: usize) -> Result<SemanticA
     let file_limit = max_files.clamp(1, MAX_PROVIDER_FILES);
     let scan_limit = automatic_scan_limit(file_limit);
     let (paths, mut truncated) = workspace.source_files_background_with_stamps(".", scan_limit)?;
+    let input_state = coverage::input_state(workspace, ".", true)?;
+    truncated |= input_state.input_scan_truncated;
     let mut providers = BTreeMap::<String, PathBuf>::new();
     let mut inputs = Vec::<StampedSourcePath>::new();
     let mut remaining = file_limit;
@@ -57,6 +65,8 @@ pub(crate) fn state(workspace: &Workspace, max_files: usize) -> Result<SemanticA
     inputs.dedup_by(|left, right| left.0 == right.0);
     let file_count = inputs.len();
     let mut hasher = Sha256::new();
+    hasher.update(input_state.input_fingerprint.as_bytes());
+    hasher.update(b"\n");
     let mut first = true;
     for (path, stamp) in &inputs {
         if !first {

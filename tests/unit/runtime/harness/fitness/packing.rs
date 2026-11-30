@@ -44,10 +44,12 @@ fn packet_case(language: &str) -> Case {
         ("server", "serve_packet", caller),
     ] {
         let path = format!("src/{stem}.{extension}");
-        let prefix = if language == "go" {
-            "package packet\n\n"
-        } else {
-            ""
+        let prefix = match (language, stem) {
+            ("go", _) => "package packet\n\n",
+            ("rust", "server") => "use crate::decoder::decode_frame;\n",
+            ("typescript", "server") => "import { decode_frame } from './decoder';\n",
+            ("python", "server") => "from .decoder import decode_frame\n",
+            _ => "",
         };
         case.files.insert(path.clone(), format!("{prefix}{source}"));
         case.required.push(Gold {
@@ -160,7 +162,10 @@ fn engineering_fitness_packing_tight_source_keeps_matching_file_sha() {
 fn engineering_fitness_packing_related_expansion_keeps_ranked_bodies() {
     let mut case = packet_case("rust");
     let source = "pub fn route_packet(size: usize) -> bool {\n    decode_frame(size)\n}\n";
-    case.files.insert("src/router.rs".into(), source.into());
+    case.files.insert(
+        "src/router.rs".into(),
+        format!("use crate::decoder::decode_frame;\n{source}"),
+    );
     case.required.push(Gold {
         identity: Identity::new("src/router.rs", "route_packet"),
         fragment: source.into(),

@@ -121,6 +121,8 @@
     - expose bounded directional graph-chain queries for calls, impact and all-evidence exploration with symbol-root search, upstream/downstream distance and hard node/depth limits
     - preserve Design ownership, test/proof, semantic-provider and runtime-provider edges so Engineering Digital Twin views can explain why nodes are related without inventing certainty
     - invalidate cached syntax facts when source content changes even if size and mtime are replayed
+    - resolve syntax call candidates from AST receiver, language, lexical scope and explicit import evidence independently from shortened display signatures
+    - disclose incomplete source scans when matching files are omitted by read limits or traversal failures
   constraints:
     - CONSTRAINT-EXPLICIT-PRECISION
   implementation:
@@ -139,6 +141,8 @@
     - kind: symbol
       path: src/graph/code_index/indexing.rs
       symbol: CodeIndex::cached_record_if_fresh
+    - kind: file
+      path: src/graph/code_index/imports.rs
     - kind: symbol
       path: src/graph/code_index/context.rs
       symbol: CodeIndex::symbol_context
@@ -181,7 +185,7 @@
   responsibilities:
     - persist bounded meaningful Software Graph revisions
     - query and diff stable graph identities without provenance churn noise
-    - overlay provider revisions without losing precision metadata
+    - overlay provider revisions without losing precision or coverage metadata; scoped and partial snapshots must remain explicit and legacy snapshots without coverage cannot establish fresh LSP completeness
   constraints:
     - CONSTRAINT-EXPLICIT-PRECISION
     - CONSTRAINT-EVIDENCE-PROVENANCE
@@ -211,7 +215,8 @@
     - expose symbol-first semantic navigation for definition, hover, references, incoming/outgoing calls and implementations while keeping simple localization on Tree-sitter/search, trying an installed alternate when the canonical provider fails initialization, falling back honestly when no trusted provider exists, and reporting unsupported capabilities separately from failed LSP subrequests
     - plan semantic rename and edit-only code actions through LSP without granting provider write authority; organize-imports and version-matched quick fixes reject provider commands, resource/external/multi-file/partial/stale/ambiguous/sensitive edits and translate accepted edits into bounded SHA-pinned apply_file_edits arguments
     - reject Workspace-local provider executables, scrub execution-injection environment state, and retain explicit trust for providers without an automatic safety profile
-    - reject stale semantic revisions from composite graph use
+    - reject stale semantic revisions from composite graph use and bind reuse to the authorized input inventory, including source additions/deletions and dependency or configuration changes
+    - retain scope, successful file counts, failed subrequest counts and relation-budget omissions across persistence and cache hits
   constraints:
     - CONSTRAINT-EXPLICIT-PRECISION
     - CONSTRAINT-EVIDENCE-PROVENANCE
@@ -223,6 +228,8 @@
     - kind: symbol
       path: src/semantics/provider/support.rs
       symbol: refresh
+    - kind: file
+      path: src/semantics/provider/coverage.rs
     - kind: symbol
       path: src/semantics/provider/auto.rs
       symbol: state

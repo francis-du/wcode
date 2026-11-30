@@ -399,6 +399,24 @@ impl Workspace {
         Ok((scan.paths.into_iter().zip(stamps).collect(), scan.truncated))
     }
 
+    pub(crate) fn source_paths_background_with_stamps(
+        &self,
+        path: &str,
+        max_entries: usize,
+    ) -> Result<(Vec<StampedSourcePath>, bool)> {
+        let scan = self.scan_source_files(
+            path,
+            max_entries,
+            crate::resource::WorkClass::Background,
+            false,
+            true,
+        )?;
+        let stamps = scan
+            .stamps
+            .expect("source path scan requested metadata stamps");
+        Ok((scan.paths.into_iter().zip(stamps).collect(), scan.truncated))
+    }
+
     pub(crate) fn source_files_background(
         &self,
         path: &str,
@@ -512,25 +530,31 @@ impl Workspace {
         let mut visited = 0usize;
         let mut cpu_slice = Some(crate::resource::cpu_work(work_class));
         let honor_parent_ignores = start == self.root;
-        for entry in repository_walk_builder(&start, honor_parent_ignores)
-            .build()
-            .filter_map(|entry| entry.ok())
-        {
+        for entry in repository_walk_builder(&start, honor_parent_ignores).build() {
             visited = visited.saturating_add(1);
             if visited.is_multiple_of(64) {
                 drop(cpu_slice.take());
                 cpu_slice = Some(crate::resource::cpu_work(work_class));
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    truncated = true;
+                    continue;
+                }
+            };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let relative = portable_relative_path(entry.path().strip_prefix(&self.root)?);
+            if !indexable(Path::new(&relative)) {
                 continue;
             }
             let metadata = if readable_only || capture_stamps {
                 match entry.metadata() {
                     Ok(metadata) => Some(metadata),
                     Err(_) => {
-                        if capture_stamps {
-                            truncated = true;
-                        }
+                        truncated = true;
                         continue;
                     }
                 }
@@ -542,10 +566,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|metadata| metadata.len() > MAX_READ_BYTES)
             {
-                continue;
-            }
-            let relative = portable_relative_path(entry.path().strip_prefix(&self.root)?);
-            if !indexable(Path::new(&relative)) {
+                truncated = true;
                 continue;
             }
             if paths.len() == limit {

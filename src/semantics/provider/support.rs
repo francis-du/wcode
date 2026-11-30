@@ -86,6 +86,7 @@ async fn refresh_impl(
     }
     let max_files = max_files.clamp(1, MAX_PROVIDER_FILES);
     let max_symbols = max_symbols.clamp(1, MAX_PROVIDER_SYMBOLS);
+    let (input_coverage, input_paths) = coverage::capture_inputs(workspace, path, automatic_only)?;
     let discovery_limit = auto::automatic_scan_limit(max_files);
     let (paths, scan_truncated) = if automatic_only {
         workspace.source_files_background(path, discovery_limit)?
@@ -110,6 +111,10 @@ async fn refresh_impl(
             .2
             .push((source_path, language));
     }
+    let discovered = assignments
+        .iter()
+        .map(|(id, (_, _, files))| (id.clone(), files.len()))
+        .collect::<BTreeMap<_, _>>();
     let assignment_truncated = auto::trim_provider_assignments(&mut assignments, max_files);
 
     if !automatic_only {
@@ -122,7 +127,7 @@ async fn refresh_impl(
     let mut imports = Vec::new();
     let mut fallbacks = Vec::new();
     let mut failures = Vec::new();
-    let mut truncated = scan_truncated || assignment_truncated;
+    let mut truncated = scan_truncated || assignment_truncated || input_coverage.truncated;
     for (_, (provider, executable, files)) in assignments {
         let work_class = if automatic_only {
             crate::resource::WorkClass::Background
@@ -136,12 +141,28 @@ async fn refresh_impl(
                 continue;
             }
         };
-        let revision = provider_revision(provider, &executable, max_symbols, &prepared);
+        let mut coverage = input_coverage.clone();
+        coverage.files_discovered = discovered.get(provider.id).copied().unwrap_or(files.len());
+        coverage.files_selected = prepared.len();
+        coverage.dependency_fingerprint = coverage::dependency_fingerprint(
+            &input_paths,
+            &prepared,
+            &coverage.configuration_fingerprint,
+        );
+        if scan_truncated {
+            coverage::mark_truncated(&mut coverage, "discovery_scan_limit");
+        }
+        if coverage.files_selected < coverage.files_discovered {
+            coverage::mark_truncated(&mut coverage, "file_limit");
+        }
+        let revision = provider_revision(provider, &executable, max_symbols, &prepared, &coverage);
         let provider_name = format!("lsp:{}", provider.id);
         if let Some(cached) = existing
             .get(&provider_name)
-            .filter(|cached| cached.revision == revision)
+            .filter(|cached| cached_provider_is_reusable(workspace, cached, &revision))
         {
+            let cached_coverage = cached.coverage.as_ref().expect("cache requires coverage");
+            truncated |= cached_coverage.truncated;
             if automatic_provider(provider) || !automatic_only {
                 match sessions.handle(workspace, provider, &executable) {
                     Ok(handle) => {
@@ -160,26 +181,19 @@ async fn refresh_impl(
                     )),
                 }
             }
-            runs.push(SemanticProviderRun {
-                provider: provider_name,
-                languages: prepared
-                    .iter()
-                    .map(|source| source.language)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                files: prepared.len(),
-                nodes: cached.nodes.len(),
-                edges: cached.edges.len(),
-                call_hierarchy: cached.edges.iter().any(|edge| edge.kind == EdgeKind::Calls),
-                implementation_resolution: cached
-                    .edges
-                    .iter()
-                    .any(|edge| edge.kind == EdgeKind::Implements),
-                cached: true,
-                revision,
-            });
+            runs.push(
+                cached_provider_run(cached, &prepared).expect("cache requires reusable coverage"),
+            );
             continue;
+        }
+        if existing.get(&provider_name).is_none_or(|previous| {
+            previous.coverage.as_ref().is_none_or(|previous| {
+                previous.dependency_fingerprint != coverage.dependency_fingerprint
+                    || previous.input_scan_truncated
+            })
+        }) || coverage.input_scan_truncated
+        {
+            sessions.invalidate(workspace, provider, &executable);
         }
         match build_provider_import_timed(
             sessions,
@@ -188,12 +202,13 @@ async fn refresh_impl(
             &executable,
             &prepared,
             max_symbols,
-            revision,
+            (revision, coverage.clone()),
         )
         .await
         {
             Ok((import, run, was_truncated)) => {
                 truncated |= was_truncated;
+                append_coverage_failure(&mut failures, &run);
                 runs.push(run);
                 imports.push(import);
             }
@@ -218,8 +233,15 @@ async fn refresh_impl(
                     ));
                     continue;
                 }
-                let alternate_revision =
-                    provider_revision(alternate, &alternate_executable, max_symbols, &prepared);
+                let alternate_revision = provider_revision(
+                    alternate,
+                    &alternate_executable,
+                    max_symbols,
+                    &prepared,
+                    &coverage,
+                );
+                // A different provider may have an older warm project view.
+                sessions.invalidate(workspace, alternate, &alternate_executable);
                 match build_provider_import_timed(
                     sessions,
                     workspace,
@@ -227,7 +249,7 @@ async fn refresh_impl(
                     &alternate_executable,
                     &prepared,
                     max_symbols,
-                    alternate_revision,
+                    (alternate_revision, coverage.clone()),
                 )
                 .await
                 {
@@ -245,6 +267,7 @@ async fn refresh_impl(
                                 .join(",")
                         ));
                         truncated |= was_truncated;
+                        append_coverage_failure(&mut failures, &run);
                         runs.push(run);
                         imports.push(import);
                     }
@@ -272,6 +295,57 @@ async fn refresh_impl(
     })
 }
 
+pub(super) fn cached_provider_is_reusable(
+    workspace: &Workspace,
+    cached: &GraphProviderImport,
+    revision: &str,
+) -> bool {
+    cached.revision == revision
+        && cached.coverage.as_ref().is_some_and(coverage::cacheable)
+        && crate::graph_provider_store::freshness(workspace, cached)
+            == crate::graph_provider_store::GraphProviderFreshness::Fresh
+}
+
+pub(super) fn cached_provider_run(
+    cached: &GraphProviderImport,
+    prepared: &[PreparedSemanticSource],
+) -> Option<SemanticProviderRun> {
+    let coverage = cached
+        .coverage
+        .as_ref()
+        .filter(|coverage| coverage::cacheable(coverage))?;
+    Some(SemanticProviderRun {
+        provider: cached.provider.clone(),
+        languages: prepared
+            .iter()
+            .map(|source| source.language)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        files: coverage.files_indexed,
+        nodes: cached.nodes.len(),
+        edges: cached.edges.len(),
+        call_hierarchy: coverage.call_hierarchy,
+        implementation_resolution: coverage.implementation_resolution,
+        cached: true,
+        revision: cached.revision.clone(),
+        coverage: coverage.clone(),
+    })
+}
+
+fn append_coverage_failure(failures: &mut Vec<String>, run: &SemanticProviderRun) {
+    let coverage = &run.coverage;
+    if coverage.files_failed + coverage.call_queries_failed + coverage.implementation_queries_failed
+        > 0
+    {
+        failures.push(format!(
+            "{} incomplete: {} file queries, {} call queries, {} implementation queries failed; see run coverage",
+            run.provider, coverage.files_failed, coverage.call_queries_failed,
+            coverage.implementation_queries_failed
+        ));
+    }
+}
+
 async fn build_provider_import_timed(
     sessions: &SemanticSessionPool,
     workspace: &Workspace,
@@ -279,7 +353,7 @@ async fn build_provider_import_timed(
     executable: &Path,
     prepared: &[PreparedSemanticSource],
     max_symbols: usize,
-    revision: String,
+    input: (String, GraphProviderCoverage),
 ) -> Result<(GraphProviderImport, SemanticProviderRun, bool)> {
     timeout(
         LSP_PROVIDER_TIMEOUT,
@@ -290,7 +364,7 @@ async fn build_provider_import_timed(
             executable,
             prepared,
             max_symbols,
-            revision,
+            input,
         ),
     )
     .await
@@ -360,6 +434,7 @@ pub(super) fn provider_revision(
     executable: &Path,
     max_symbols: usize,
     files: &[PreparedSemanticSource],
+    coverage: &GraphProviderCoverage,
 ) -> String {
     let executable_fingerprint = std::fs::metadata(executable)
         .ok()
@@ -376,10 +451,17 @@ pub(super) fn provider_revision(
     let mut fingerprints = files.iter().collect::<Vec<_>>();
     fingerprints.sort_by(|left, right| left.source.path.cmp(&right.source.path));
     let mut hasher = Sha256::new();
-    hasher.update(b"semantic-provider-v2\n");
+    hasher.update(b"semantic-provider-v3\n");
+    hasher.update(coverage.scope.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(coverage.input_fingerprint.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(coverage.files_discovered.to_le_bytes());
+    hasher.update([u8::from(coverage.truncated)]);
     hasher.update(provider.id.as_bytes());
     hasher.update(b"\n");
     hasher.update(executable_fingerprint.as_bytes());
+    hasher.update(executable.to_string_lossy().as_bytes());
     hasher.update(b"\n");
     hasher.update(max_symbols.to_string().as_bytes());
     hasher.update(b"\n");
@@ -409,27 +491,37 @@ pub(super) fn flatten_document_symbols(
     path: &str,
     parent: Option<&str>,
     output: &mut Vec<DocumentSymbol>,
-) {
+) -> usize {
     let Some(items) = value.as_array() else {
-        return;
+        return usize::from(!value.is_null());
     };
+    let mut invalid = 0;
     for item in items {
-        let Some(name) = item.get("name").and_then(Value::as_str) else {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        else {
+            invalid += 1;
             continue;
         };
-        let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(13);
+        let Some(kind) = item
+            .get("kind")
+            .and_then(Value::as_u64)
+            .filter(|kind| (1..=26).contains(kind))
+        else {
+            invalid += 1;
+            continue;
+        };
         let range = item
             .get("selectionRange")
             .or_else(|| item.get("range"))
             .or_else(|| item.pointer("/location/range"));
-        let line = range
-            .and_then(|range| range.pointer("/start/line"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let character = range
-            .and_then(|range| range.pointer("/start/character"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let Some((line, character)) = range.and_then(|range| relation_range_start(range).ok())
+        else {
+            invalid += 1;
+            continue;
+        };
         let qualified_name = parent
             .map(|parent| format!("{parent}::{name}"))
             .unwrap_or_else(|| name.to_owned());
@@ -442,9 +534,53 @@ pub(super) fn flatten_document_symbols(
             character,
         });
         if let Some(children) = item.get("children") {
-            flatten_document_symbols(children, path, Some(&qualified_name), output);
+            invalid += flatten_document_symbols(children, path, Some(&qualified_name), output);
         }
     }
+    invalid
+}
+
+fn workspace_target_path(workspace: &Workspace, uri: &str) -> Result<Option<String>> {
+    let url = Url::parse(uri).context("relation target URI is invalid")?;
+    if url.scheme() != "file" {
+        return Ok(None);
+    }
+    let path = url
+        .to_file_path()
+        .map_err(|_| anyhow!("relation target file URI is invalid"))?;
+    if !path.starts_with(workspace.root()) {
+        return Ok(None);
+    }
+    let relative = path
+        .strip_prefix(workspace.root())?
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    // Enforce protected paths and symlink boundaries before reading a target.
+    workspace.source_metadata_stamp(&relative)?;
+    Ok(Some(relative))
+}
+
+fn relation_range_start(range: &Value) -> Result<(u64, u64)> {
+    let position = |field: &str| -> Result<(u64, u64)> {
+        let line = range
+            .pointer(&format!("/{field}/line"))
+            .and_then(Value::as_u64)
+            .filter(|value| *value < u64::MAX)
+            .ok_or_else(|| anyhow!("missing relation line"))?;
+        let character = range
+            .pointer(&format!("/{field}/character"))
+            .and_then(Value::as_u64)
+            .filter(|value| *value < u64::MAX)
+            .ok_or_else(|| anyhow!("missing relation character"))?;
+        Ok((line, character))
+    };
+    let start = position("start")?;
+    if start > position("end")? {
+        bail!("relation range is reversed");
+    }
+    Ok(start)
 }
 
 pub(super) fn call_hierarchy_node(
@@ -452,33 +588,29 @@ pub(super) fn call_hierarchy_node(
     provider: &str,
     item: &Value,
     source_sha_by_path: &mut std::collections::HashMap<String, Option<String>>,
-) -> Option<GraphImportNode> {
-    let uri = item.get("uri")?.as_str()?;
-    let url = Url::parse(uri).ok()?;
-    let path = url.to_file_path().ok()?;
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(workspace.root()) {
-        return None;
-    }
-    let relative = canonical
-        .strip_prefix(workspace.root())
-        .ok()?
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    let name = item.get("name")?.as_str()?;
-    let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(13);
-    let range = item.get("selectionRange").or_else(|| item.get("range"));
-    let line = range
-        .and_then(|range| range.pointer("/start/line"))
+) -> Result<Option<GraphImportNode>> {
+    let uri = item
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing call target URI"))?;
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("missing call target name"))?;
+    let kind = item
+        .get("kind")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let character = range
-        .and_then(|range| range.pointer("/start/character"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let id = semantic_node_id(provider, &relative, line, character, name);
+        .filter(|kind| (1..=26).contains(kind))
+        .ok_or_else(|| anyhow!("missing call target kind"))?;
+    let range = item
+        .get("selectionRange")
+        .or_else(|| item.get("range"))
+        .ok_or_else(|| anyhow!("missing call target range"))?;
+    let (line, character) = relation_range_start(range)?;
+    let Some(relative) = workspace_target_path(workspace, uri)? else {
+        return Ok(None);
+    };
     let source_sha256 = source_sha_by_path
         .entry(relative.clone())
         .or_insert_with(|| {
@@ -487,64 +619,65 @@ pub(super) fn call_hierarchy_node(
                 .ok()
                 .map(|source| source.sha256)
         })
-        .clone();
+        .clone()
+        .ok_or_else(|| anyhow!("call target source is unreadable"))?;
+    let id = semantic_node_id(provider, &relative, line, character, name);
     let mut attributes = BTreeMap::new();
     attributes.insert("path".into(), json!(relative));
-    if let Some(source_sha256) = source_sha256 {
-        attributes.insert("source_sha256".into(), json!(source_sha256));
-    }
+    attributes.insert("source_sha256".into(), json!(source_sha256));
     attributes.insert("name".into(), json!(name));
     attributes.insert("qualified_name".into(), json!(name));
     attributes.insert("lsp_kind".into(), json!(kind));
     attributes.insert("line".into(), json!(line + 1));
     attributes.insert("character".into(), json!(character + 1));
-    Some(GraphImportNode {
+    Ok(Some(GraphImportNode {
         id,
         kind: lsp_node_kind(kind),
         label: name.to_owned(),
         attributes,
-    })
+    }))
+}
+
+#[derive(Default)]
+pub(super) struct ImplementationLocations {
+    pub locations: Vec<(String, u64, u64)>,
+    pub excluded: usize,
+    pub invalid: usize,
 }
 
 pub(super) fn implementation_locations(
     workspace: &Workspace,
     value: &Value,
-) -> Vec<(String, u64, u64)> {
-    let items = if let Some(items) = value.as_array() {
-        items.iter().collect::<Vec<_>>()
-    } else if value.is_object() {
-        vec![value]
-    } else {
-        Vec::new()
+) -> Result<ImplementationLocations> {
+    let items = match value {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().collect::<Vec<_>>(),
+        Value::Object(_) => vec![value],
+        _ => bail!("implementation result is neither locations nor null"),
     };
-    items
-        .into_iter()
-        .filter_map(|item| {
+    let mut result = ImplementationLocations::default();
+    for item in items {
+        let location = (|| -> Result<_> {
             let uri = item
                 .get("uri")
-                .or_else(|| item.get("targetUri"))?
-                .as_str()?;
-            let url = Url::parse(uri).ok()?;
-            let path = url.to_file_path().ok()?.canonicalize().ok()?;
-            if !path.starts_with(workspace.root()) {
-                return None;
-            }
-            let relative = path
-                .strip_prefix(workspace.root())
-                .ok()?
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
+                .or_else(|| item.get("targetUri"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing implementation URI"))?;
             let range = item
                 .get("range")
                 .or_else(|| item.get("targetSelectionRange"))
-                .or_else(|| item.get("targetRange"))?;
-            let line = range.pointer("/start/line")?.as_u64()?;
-            let character = range.pointer("/start/character")?.as_u64()?;
-            Some((relative, line, character))
-        })
-        .collect()
+                .or_else(|| item.get("targetRange"))
+                .ok_or_else(|| anyhow!("missing implementation range"))?;
+            let (line, character) = relation_range_start(range)?;
+            Ok(workspace_target_path(workspace, uri)?.map(|path| (path, line, character)))
+        })();
+        match location {
+            Ok(Some(location)) => result.locations.push(location),
+            Ok(None) => result.excluded += 1,
+            Err(_) => result.invalid += 1,
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn call_hierarchy_candidate(kind: u64) -> bool {
