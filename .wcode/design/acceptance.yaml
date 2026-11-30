@@ -151,7 +151,7 @@
   verification:
     - {kind: test, path: tests/unit/graph/calls.rs, symbol: software_graph_reuses_indexed_symbols_and_marks_syntax_precision}
     - {kind: test, path: tests/unit/graph/calls.rs, symbol: graph_budget_ambiguity_cross_file_is_not_erased_by_truncation}
-    - {kind: test, path: tests/unit/graph/calls.rs, symbol: graph_budget_ambiguity_same_file_is_not_erased_by_truncation}
+    - {kind: test, path: tests/unit/graph/calls.rs, symbol: graph_budget_qualified_same_file_does_not_redirect_to_unqualified_homonym}
     - {kind: test, path: tests/unit/graph/calls.rs, symbol: graph_budget_ambiguity_omitted_inner_caller_is_not_attributed_to_parent}
     - {kind: test, path: tests/unit/graph/calls.rs, symbol: graph_budget_ambiguity_preserves_explicit_cross_file_target}
     - {kind: test, path: tests/unit/graph/consistency.rs, symbol: concurrent_cold_queries_share_one_parse_across_entrypoints}
