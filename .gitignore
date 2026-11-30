@@ -35,6 +35,9 @@ __pycache__/
 *.log
 *.pid
 
+# Local Git worktrees
+/.worktrees/
+
 # Coverage / profiling output
 /coverage/
 /coverage-report/

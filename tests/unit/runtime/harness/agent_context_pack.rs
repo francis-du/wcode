@@ -375,6 +375,9 @@ mod tests {
                 provider: "lsp:fixture".into(),
                 precision: GraphPrecision::Semantic,
                 revision: "semantic-fixture-1".into(),
+                coverage: Some(
+                    crate::semantic_provider::semantic_input_state(&workspace, ".", false).unwrap(),
+                ),
                 nodes: vec![
                     crate::graph::GraphImportNode {
                         id: "semantic:feature-entry".into(),

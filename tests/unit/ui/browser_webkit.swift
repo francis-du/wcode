@@ -12,6 +12,7 @@ final class BrowserAudit: NSObject, WKNavigationDelegate {
     var totalCases = 0
     var finished = false
     var phase = "initializing"
+    var screenshotPrefix: String?
     // The 256-case matrix needs bounded headroom on shared CI runners.
     var timeoutSeconds: Double = 180
     let check = #"""
@@ -73,6 +74,16 @@ final class BrowserAudit: NSObject, WKNavigationDelegate {
         children.forEach((child,i)=>{const a=r(child);check(a.left>=parent.left-1&&a.right<=parent.right+1&&a.bottom<=parent.bottom+1,'grid child outside '+grid.className,child,grid);
           children.slice(i+1).forEach(other=>{const b=r(other);check(Math.min(a.right,b.right)-Math.max(a.left,b.left)<=1||Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)<=1,'grid overlap '+grid.className,child,other);});});
       });
+      if(state.workspaceTab==='overview'){
+        document.querySelectorAll('.object-navigator-item').forEach(row=>{
+          if(!visible(row))return;
+          const kind=row.querySelector('.object-navigator-kind'),title=row.querySelector('.object-navigator-copy');
+          if(!kind||!title)return;
+          const label=document.createRange();
+          label.selectNodeContents(kind);
+          check(label.getBoundingClientRect().right<=r(title).left+1,'object type text overlaps its title',kind,row);
+        });
+      }
       if(state.workspaceTab==='changes'){
         const inspector=document.querySelector('.change-inspector'),source=inspector?.querySelector('.change-source');
         check(inspector&&visible(inspector),'change inspector hidden',inspector);
@@ -373,6 +384,12 @@ final class BrowserAudit: NSObject, WKNavigationDelegate {
         for width in [320,720,1024,1440] {for lang in ["en","zh-CN"] {for theme in ["dark","light"] {scenarios.append((width,lang,theme,"codegraph-source"))}}}
         for view in ["activity","changes","requirements","files","architecture-blueprint","architecture-components","architecture-dependencies"] {for width in [320,720,1024,1440] {for lang in ["en","zh-CN"] {for theme in ["dark","light"] {scenarios.append((width,lang,theme,view))}}}}
         totalCases=scenarios.count
+        if let option=CommandLine.arguments.first(where:{$0.hasPrefix("--screenshots=")}) {
+            let value=String(option.dropFirst("--screenshots=".count))
+            guard !value.isEmpty,value.allSatisfy({$0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")})
+            else {fputs("Invalid screenshot prefix\n",stderr);exit(2)}
+            screenshotPrefix=value
+        }
         if let option=CommandLine.arguments.first(where:{$0.hasPrefix("--timeout=")}) {
             let value=String(option.dropFirst("--timeout=".count))
             if let seconds=Double(value),seconds>=1 { timeoutSeconds=seconds }
@@ -413,6 +430,25 @@ final class BrowserAudit: NSObject, WKNavigationDelegate {
         } catch {fputs("Cannot persist browser audit: \(error)\n",stderr);exit(2)}
         exit(failures==0 ? 0:1)
     }
+    func capture(_ report: [String:Any], width: Int, language: String, theme: String, tab: String) {
+        guard let prefix=screenshotPrefix else { reports.append(report);next();return }
+        let configuration=WKSnapshotConfiguration()
+        configuration.rect=CGRect(x:0,y:0,width:width,height:900)
+        configuration.snapshotWidth=NSNumber(value:width)
+        web.takeSnapshot(with:configuration) { image,error in
+            guard let image,let tiff=image.tiffRepresentation,
+                  let bitmap=NSBitmapImageRep(data:tiff),
+                  let data=bitmap.representation(using:.png,properties:[:]) else {
+                self.finish("Screenshot failed: \(String(describing:error))");return
+            }
+            let path="target/\(prefix)-\(width)-\(language)-\(theme)-\(tab).png"
+            do {
+                try data.write(to:URL(fileURLWithPath:path),options:.atomic)
+                var captured=report;captured["screenshot"]=path
+                self.reports.append(captured);self.next()
+            } catch {self.finish("Screenshot write failed: \(error)")}
+        }
+    }
     func next(){
         guard !finished else{return}
         guard index<scenarios.count else{finish();return}
@@ -433,7 +469,7 @@ final class BrowserAudit: NSObject, WKNavigationDelegate {
                     guard error==nil,var report=value as? [String:Any] else{self.finish("Browser check failed: \(String(describing:error))");return}
                     // Preserve the requested view separately from its shared DOM tab.
                     report["scenario"]=tab
-                    self.reports.append(report);self.next()
+                    self.capture(report,width:width,language:lang,theme:theme,tab:tab)
                 }
             }
         }

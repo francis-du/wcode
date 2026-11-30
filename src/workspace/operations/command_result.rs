@@ -83,6 +83,22 @@ pub(super) async fn collect_command_result(
         && !wait_failed
         && !output_incomplete
         && status.is_some_and(|status| status.success());
+    let retry_guidance = if success {
+        None
+    } else if program == "git"
+        && sandbox == "direct"
+        && !timed_out
+        && !output_incomplete
+        && status.as_ref().and_then(|status| status.code()) == Some(128)
+        && stderr.lines().any(|line| {
+            line.starts_with("fatal: could not read Username for 'https://")
+                && line.ends_with(": terminal prompts disabled")
+        })
+    {
+        Some("Git HTTPS authentication is unavailable in this command. WCode disables credential helpers and interactive prompts. Inspect remote state before retrying via an operator-configured SSH remote or authorized local Git. Do not put credentials in command arguments.")
+    } else {
+        Some("Inspect actual effects and diagnostics before retrying. No rollback or automatic retry was performed.")
+    };
     let raw_stdout = stdout.clone();
     let (stdout, stderr, redacted) = redact_command_streams(stdout, stderr);
     #[cfg(unix)]
@@ -106,8 +122,6 @@ pub(super) async fn collect_command_result(
         timed_out,
         output_incomplete,
         sandbox,
-        retry_guidance: (!success).then_some(
-            "Inspect actual effects and diagnostics before retrying. No rollback or automatic retry was performed.",
-        ),
+        retry_guidance,
     })
 }

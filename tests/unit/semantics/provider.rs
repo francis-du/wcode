@@ -732,16 +732,18 @@ fn provider_revision_changes_only_when_index_inputs_change() {
         .unwrap();
     let files = vec![("a.rs".to_owned(), SemanticLanguage::Rust)];
     let first_sources = prepare_sources(&workspace, &files).unwrap();
-    let first = provider_revision(provider, &executable, 1_000, &first_sources);
+    let coverage = coverage::input_state(&workspace, ".", false).unwrap();
+    let first = provider_revision(provider, &executable, 1_000, &first_sources, &coverage);
     let same_sources = prepare_sources(&workspace, &files).unwrap();
-    let same = provider_revision(provider, &executable, 1_000, &same_sources);
+    let same = provider_revision(provider, &executable, 1_000, &same_sources, &coverage);
     assert_eq!(first, same);
 
-    let different_bound = provider_revision(provider, &executable, 2_000, &same_sources);
+    let different_bound = provider_revision(provider, &executable, 2_000, &same_sources, &coverage);
     assert_ne!(first, different_bound);
     std::fs::write(dir.path().join("a.rs"), "fn two() {}\n").unwrap();
     let changed_sources = prepare_sources(&workspace, &files).unwrap();
-    let changed_source = provider_revision(provider, &executable, 1_000, &changed_sources);
+    let changed_source =
+        provider_revision(provider, &executable, 1_000, &changed_sources, &coverage);
     assert_ne!(first, changed_source);
 }
 

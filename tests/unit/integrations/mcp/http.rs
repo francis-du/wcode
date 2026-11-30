@@ -722,8 +722,14 @@ async fn webui_commands_run_without_approval_under_the_permissive_default() {
     );
     assert!(state.workspaces.latest_pending_authorization().is_none());
 
+    // Exercise clean admission without deleting a caller's shared Cargo target.
     let child_clean = child
-        .run_command("cargo", &["clean".to_owned()], ".", 30)
+        .run_command(
+            "cargo",
+            &["clean".to_owned(), "--dry-run".to_owned()],
+            ".",
+            30,
+        )
         .await
         .expect("catalogued development commands should run without a separate approval");
     assert!(

@@ -946,3 +946,6 @@ fn explicit_replan_keeps_unapproved_replacement_behind_write_gate() {
         "completed"
     );
 }
+
+#[path = "writer_aliases.rs"]
+mod aliases;

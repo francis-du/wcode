@@ -36,6 +36,92 @@ fn main() -> io::Result<()> {
                 }
             }
             "textDocument/didClose" => closed += 1,
+            "textDocument/documentSymbol" => {
+                if let Some(id) = id {
+                    let uri = json_string_field(&body, "uri").unwrap_or_default();
+                    if uri.contains("document_failure.rs") {
+                        respond_error(&mut output, id)?;
+                        continue;
+                    }
+                    let count = if uri.contains("many.rs") { 100 } else { 1 };
+                    let mut symbols = (0..count).map(|line| {
+                        let end = 3 + format!("f{line}").len();
+                        let range_end = format!("fn f{line}() {{}}").len();
+                        format!(r#"{{"name":"f{line}","kind":12,"range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":{range_end}}}}},"selectionRange":{{"start":{{"line":{line},"character":3}},"end":{{"line":{line},"character":{end}}}}}}}"#)
+                    }).collect::<Vec<_>>().join(",");
+                    if uri.contains("document_malformed.rs") {
+                        symbols.push_str(",{}");
+                    }
+                    respond(
+                        &mut output,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":[{symbols}]}}"#),
+                    )?;
+                }
+            }
+            "textDocument/prepareCallHierarchy" => {
+                if let Some(id) = id {
+                    let uri = json_string_field(&body, "uri").unwrap_or_default();
+                    if uri.contains("prepare_failure.rs") {
+                        respond_error(&mut output, id)?;
+                        continue;
+                    }
+                    let line = json_u64_field(&body, "line").unwrap_or(0);
+                    let item = call_item(&uri, line);
+                    let result = if uri.contains("prepare_null.rs") {
+                        "null".to_owned()
+                    } else if uri.contains("prepare_empty.rs") {
+                        "[]".to_owned()
+                    } else if uri.contains("prepare_malformed.rs") {
+                        "[{}]".to_owned()
+                    } else if uri.contains("prepare_ambiguous.rs") {
+                        format!("[{item},{item}]")
+                    } else {
+                        format!("[{item}]")
+                    };
+                    respond_result(&mut output, id, &result)?;
+                }
+            }
+            "callHierarchy/outgoingCalls" | "textDocument/implementation" => {
+                if let Some(id) = id {
+                    let uri = json_string_field(&body, "uri").unwrap_or_default();
+                    if (method == "callHierarchy/outgoingCalls" && uri.contains("calls_failure.rs"))
+                        || (method == "textDocument/implementation"
+                            && uri.contains("implementation_failure.rs"))
+                    {
+                        respond_error(&mut output, id)?;
+                        continue;
+                    }
+                    let stem = if method == "callHierarchy/outgoingCalls" {
+                        "calls"
+                    } else {
+                        "implementation"
+                    };
+                    let result = if uri.contains(&format!("{stem}_malformed.rs")) {
+                        "[{}]".to_owned()
+                    } else if uri.contains(&format!("{stem}_invalid.rs")) {
+                        "false".to_owned()
+                    } else if uri.contains(&format!("{stem}_external.rs"))
+                        || uri.contains(&format!("{stem}_missing.rs"))
+                    {
+                        let target = if uri.contains("_external.rs") {
+                            "file:///wcode-external/does-not-need-to-exist.rs".to_owned()
+                        } else {
+                            uri.replace(&format!("{stem}_missing.rs"), "missing_target.rs")
+                        };
+                        if stem == "calls" {
+                            let item = call_item(&target, 0);
+                            format!(r#"[{{"to":{item},"fromRanges":[]}}]"#)
+                        } else {
+                            format!(
+                                r#"[{{"uri":"{target}","range":{{"start":{{"line":0,"character":3}},"end":{{"line":0,"character":5}}}}}}]"#
+                            )
+                        }
+                    } else {
+                        "[]".to_owned()
+                    };
+                    respond_result(&mut output, id, &result)?;
+                }
+            }
             "textDocument/hover" => {
                 if let Some(id) = id {
                     respond(
@@ -163,6 +249,30 @@ fn publish_diagnostics(output: &mut impl Write, uri: &str, version: u64) -> io::
 fn respond(output: &mut impl Write, body: &str) -> io::Result<()> {
     write!(output, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
     output.flush()
+}
+
+fn call_item(uri: &str, line: u64) -> String {
+    let end = 3 + format!("f{line}").len();
+    let range_end = format!("fn f{line}() {{}}").len();
+    format!(
+        r#"{{"name":"f{line}","kind":12,"uri":"{uri}","range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":{range_end}}}}},"selectionRange":{{"start":{{"line":{line},"character":3}},"end":{{"line":{line},"character":{end}}}}}}}"#
+    )
+}
+
+fn respond_result(output: &mut impl Write, id: u64, result: &str) -> io::Result<()> {
+    respond(
+        output,
+        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
+    )
+}
+
+fn respond_error(output: &mut impl Write, id: u64) -> io::Result<()> {
+    respond(
+        output,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"fixture request failure"}}}}"#
+        ),
+    )
 }
 
 fn json_string_field(body: &str, field: &str) -> Option<String> {

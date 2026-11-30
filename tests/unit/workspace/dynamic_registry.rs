@@ -107,3 +107,101 @@ fn dynamic_workspace_refresh_remains_bounded_and_does_not_promote_noise() {
             .is_some_and(|root| root.contains("/noise/"))
     }));
 }
+
+#[test]
+fn dynamic_selection_reuses_a_configured_canonical_root_and_authorization() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let workspaces = Workspaces::new([root.path(), project.as_path()], true, false).unwrap();
+    let canonical_root = project.canonicalize().unwrap();
+    let canonical_id = workspaces
+        .roots()
+        .into_iter()
+        .find(|(_, path)| path == &canonical_root)
+        .unwrap()
+        .0;
+    let grant = workspaces
+        .set_all_commands_authorized(Some(&canonical_id), true)
+        .unwrap();
+    assert_eq!(grant["changed"], true);
+    let alias = format!("{}/project", workspaces.default_id());
+    assert_ne!(alias, canonical_id);
+
+    let (selected_id, selected) = workspaces.select(Some(&alias)).unwrap();
+
+    assert_eq!(selected_id, canonical_id);
+    assert_eq!(selected.root(), canonical_root);
+    assert_eq!(selected.authorization_workspace_id(), canonical_id);
+    // The permissive query always reports authorization. Its mutation receipt
+    // still reveals whether the alias retains the original stored grant.
+    let repeated_grant = workspaces
+        .set_all_commands_authorized(Some(&alias), true)
+        .unwrap();
+    assert_eq!(repeated_grant["changed"], false);
+    assert_eq!(
+        workspaces
+            .roots()
+            .iter()
+            .filter(|(_, path)| path == &canonical_root)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn dynamic_refresh_does_not_duplicate_a_configured_canonical_root() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let workspaces = Workspaces::new([root.path(), project.as_path()], false, false).unwrap();
+    let canonical_root = project.canonicalize().unwrap();
+
+    for _ in 0..2 {
+        let info = workspaces.capabilities();
+        assert_eq!(
+            info["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    entry["root"].as_str() == Some(canonical_root.to_string_lossy().as_ref())
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+// Reproduce an already-populated registry from the older discovery code.
+// This impl exists only inside the workspace unit-test module; production
+// builds expose neither a registry injection API nor an override switch.
+#[cfg(test)]
+impl Workspaces {
+    pub(crate) fn insert_legacy_duplicate_root_for_test(
+        &self,
+        canonical_id: &str,
+        alias_id: &str,
+    ) -> anyhow::Result<()> {
+        let (_, canonical) = self.select(Some(canonical_id))?;
+        let alias = Workspace::new_with_authorization(
+            canonical.root(),
+            self.allow_write,
+            self.allow_exec,
+            self.security,
+            self.authorization.clone(),
+        )?;
+        alias.set_authorization_workspace_id(alias_id);
+        let mut roots = self.roots.write().unwrap();
+        assert!(roots.iter().all(|entry| entry.id != alias_id));
+        roots.push(WorkspaceRoot {
+            id: alias_id.to_owned(),
+            workspace: alias,
+            parent_id: Some(self.default_id().to_owned()),
+            markers: vec!["git"],
+        });
+        Ok(())
+    }
+}

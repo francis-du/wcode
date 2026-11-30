@@ -371,7 +371,7 @@ fn relationship_queries_expand_the_top_graph_neighbor_body() {
     .unwrap();
     fs::write(
         root.path().join("src/caller.rs"),
-        "pub fn invoke_target() -> usize {\n    target_feature()\n}\n",
+        "use crate::target::target_feature;\npub fn invoke_target() -> usize {\n    target_feature()\n}\n",
     )
     .unwrap();
     let workspace = Workspace::new(root.path(), true, false).unwrap();

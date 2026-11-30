@@ -86,6 +86,24 @@ pub(crate) fn recent(workspace: &Workspace, limit: usize) -> Result<Vec<Reconcil
     Ok(plans)
 }
 
+pub(crate) fn retained_plan_ids(
+    workspace: &Workspace,
+) -> Result<std::collections::BTreeSet<String>> {
+    let directory = plan_directory(workspace)?;
+    if !directory.exists() {
+        return Ok(Default::default());
+    }
+    Ok(plan_paths(&directory)?
+        .iter()
+        .filter_map(|path| {
+            path.file_stem()?
+                .to_str()?
+                .rsplit_once('-')
+                .map(|(id, _)| id.to_owned())
+        })
+        .collect())
+}
+
 pub(crate) fn capabilities() -> serde_json::Value {
     serde_json::json!({
         "persistent": true,

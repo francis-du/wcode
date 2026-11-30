@@ -28,6 +28,7 @@ fn provider_fixture(provider: &str, timestamp: u64) -> StoredGraphProvider {
             provider: provider.into(),
             precision: GraphPrecision::Semantic,
             revision: format!("revision-{timestamp}"),
+            coverage: None,
             nodes: vec![GraphImportNode {
                 id: "semantic:function:a".into(),
                 kind: NodeKind::Function,
@@ -221,6 +222,8 @@ fn provider_history_hints_are_workspace_scoped_and_never_cache_source_freshness(
     fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
     let source = workspace.load_source("a.rs").unwrap();
     let mut record = provider_fixture("lsp:fixture", 1);
+    record.import.coverage =
+        Some(crate::semantic_provider::semantic_input_state(&workspace, ".", false).unwrap());
     record.import.nodes[0].attributes = BTreeMap::from([
         ("path".into(), serde_json::json!("a.rs")),
         ("source_sha256".into(), serde_json::json!(source.sha256)),
@@ -326,6 +329,9 @@ fn first_party_lsp_freshness_tracks_source_hashes() {
         provider: "lsp:fixture".into(),
         precision: GraphPrecision::Semantic,
         revision: "sha256:fixture".into(),
+        coverage: Some(
+            crate::semantic_provider::semantic_input_state(&workspace, ".", false).unwrap(),
+        ),
         nodes: vec![GraphImportNode {
             id: "semantic:function:a".into(),
             kind: NodeKind::Function,
@@ -362,6 +368,63 @@ fn first_party_lsp_freshness_tracks_source_hashes() {
 }
 
 #[test]
+fn provider_overlay_preserves_partial_coverage_and_legacy_unknown_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let workspace = Workspace::new(root.path(), false, false).unwrap();
+    let source = workspace.load_source("a.rs").unwrap();
+    let mut coverage =
+        crate::semantic_provider::semantic_input_state(&workspace, ".", false).unwrap();
+    coverage.truncated = true;
+    coverage
+        .truncation_reasons
+        .push("call_candidate_limit".into());
+    coverage.call_candidates = 100;
+    coverage.call_queries = 96;
+    let mut semantic = provider_fixture("lsp:fixture", 1).import;
+    semantic.coverage = Some(coverage);
+    semantic.nodes[0].attributes = BTreeMap::from([
+        ("path".into(), serde_json::json!("a.rs")),
+        ("source_sha256".into(), serde_json::json!(source.sha256)),
+    ]);
+    persist(&workspace, &semantic).unwrap();
+    let mut external = provider_fixture("external-fixture", 2).import;
+    external.nodes[0].id = "external:function:b".into();
+    persist(&workspace, &external).unwrap();
+    let stale = provider_fixture("lsp:legacy-without-coverage", 3).import;
+    persist(&workspace, &stale).unwrap();
+    let mut snapshot = crate::code_index::CodeIndex::new()
+        .unwrap()
+        .software_graph("fixture", &workspace, ".", 10, 100)
+        .unwrap();
+    assert!(!snapshot.truncated);
+    assert_eq!(overlay_latest(&workspace, &mut snapshot).unwrap(), 2);
+    let partial = snapshot.provider_coverage["lsp:fixture"].as_ref().unwrap();
+    assert!(partial.truncated && !partial.complete);
+    assert_eq!(partial.call_queries, 96);
+    assert_eq!(partial.scope, ".");
+    assert!(snapshot.provider_coverage["external-fixture"].is_none());
+    assert!(!snapshot
+        .provider_coverage
+        .contains_key("lsp:legacy-without-coverage"));
+    assert!(
+        !snapshot.truncated,
+        "source truncation is separate from provider coverage"
+    );
+    let mut encoded = serde_json::to_value(&snapshot).unwrap();
+    let decoded: SoftwareGraphSnapshot = serde_json::from_value(encoded.clone()).unwrap();
+    assert!(
+        decoded.provider_coverage["lsp:fixture"]
+            .as_ref()
+            .unwrap()
+            .truncated
+    );
+    encoded.as_object_mut().unwrap().remove("provider_coverage");
+    let legacy: SoftwareGraphSnapshot = serde_json::from_value(encoded).unwrap();
+    assert!(legacy.provider_coverage.is_empty());
+}
+
+#[test]
 fn latest_provider_revision_wins_without_losing_other_providers() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(dir.path(), false, false).unwrap();
@@ -369,6 +432,7 @@ fn latest_provider_revision_wins_without_losing_other_providers() {
         provider: "rust-analyzer".into(),
         precision: GraphPrecision::Semantic,
         revision: "one".into(),
+        coverage: None,
         nodes: vec![GraphImportNode {
             id: "semantic:function:a".into(),
             kind: NodeKind::Function,
