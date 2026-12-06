@@ -198,13 +198,22 @@ async fn semantic_coverage_reports_each_lsp_failure_stage_and_does_not_cache_fai
 fn semantic_relation_decoders_distinguish_invalid_and_excluded_targets() {
     let root = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(root.path(), false, false).unwrap();
-    let external = json!({"uri":"file:///outside/unavailable.rs", "range":{
-        "start":{"line":0,"character":0}, "end":{"line":0,"character":1}
-    }});
-    let resolved = implementation_locations(&workspace, &json!([external, {}])).unwrap();
+    std::fs::write(root.path().join("inside.rs"), "fn inside() {}\n").unwrap();
+    let range = json!({"start":{"line":0,"character":0}, "end":{"line":0,"character":1}});
+    let inside = Url::from_file_path(workspace.root().join("inside.rs")).unwrap();
+    let external = Url::from_file_path(workspace.root().with_extension("rs")).unwrap();
+    let resolved = implementation_locations(
+        &workspace,
+        &json!([
+            {"uri": inside.as_str(), "range": range},
+            {"uri": external.as_str(), "range": range},
+            {}
+        ]),
+    )
+    .unwrap();
     assert_eq!(resolved.excluded, 1);
     assert_eq!(resolved.invalid, 1);
-    assert!(resolved.locations.is_empty());
+    assert_eq!(resolved.locations, [("inside.rs".to_owned(), 0, 0)]);
     assert!(implementation_locations(&workspace, &json!("invalid")).is_err());
 }
 
@@ -394,7 +403,9 @@ fn semantic_configuration_content_hash_survives_restored_mtime() {
     let (_, original) = prepare(&workspace, &["a.rs"]);
     let metadata = std::fs::metadata(&config).unwrap();
     std::fs::write(&config, "module b\n").unwrap();
-    std::fs::File::open(&config)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&config)
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
         .unwrap();

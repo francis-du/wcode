@@ -548,11 +548,14 @@ fn workspace_target_path(workspace: &Workspace, uri: &str) -> Result<Option<Stri
     let path = url
         .to_file_path()
         .map_err(|_| anyhow!("relation target file URI is invalid"))?;
-    if !path.starts_with(workspace.root()) {
+    // A Windows file URI uses a drive/UNC path, not canonicalize's verbatim prefix.
+    let uri_root = Url::from_directory_path(workspace.root())
+        .and_then(|root| root.to_file_path())
+        .map_err(|_| anyhow!("workspace root cannot be represented as a file URI"))?;
+    let Ok(relative) = path.strip_prefix(uri_root) else {
         return Ok(None);
-    }
-    let relative = path
-        .strip_prefix(workspace.root())?
+    };
+    let relative = relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()

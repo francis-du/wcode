@@ -104,7 +104,11 @@ fn main() -> io::Result<()> {
                         || uri.contains(&format!("{stem}_missing.rs"))
                     {
                         let target = if uri.contains("_external.rs") {
-                            "file:///wcode-external/does-not-need-to-exist.rs".to_owned()
+                            if cfg!(windows) {
+                                "file:///C:/wcode-external/does-not-need-to-exist.rs".to_owned()
+                            } else {
+                                "file:///wcode-external/does-not-need-to-exist.rs".to_owned()
+                            }
                         } else {
                             uri.replace(&format!("{stem}_missing.rs"), "missing_target.rs")
                         };
