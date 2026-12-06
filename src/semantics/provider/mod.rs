@@ -1,7 +1,8 @@
 use crate::authorization::AuthorizationKind;
 use crate::evidence_store::workspace_state_directory;
 use crate::graph::{
-    EdgeKind, GraphImportEdge, GraphImportNode, GraphPrecision, GraphProviderImport, NodeKind,
+    EdgeKind, GraphImportEdge, GraphImportNode, GraphPrecision, GraphProviderCoverage,
+    GraphProviderImport, NodeKind,
 };
 use crate::workspace::{redact_sensitive_text, SourceDocument, StampedSourcePath, Workspace};
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,6 +23,10 @@ const MAX_PROVIDER_EDGES: usize = 8_000;
 const MAX_PROVIDER_RELATION_SYMBOLS: usize = 96;
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const LSP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[path = "coverage.rs"]
+mod coverage;
+pub(crate) use coverage::input_state as semantic_input_state;
 
 #[path = "registry.rs"]
 mod registry;
@@ -213,6 +218,7 @@ pub struct SemanticProviderRun {
     pub implementation_resolution: bool,
     pub cached: bool,
     pub revision: String,
+    pub coverage: GraphProviderCoverage,
 }
 
 #[derive(Clone, Debug, Serialize)]

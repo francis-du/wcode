@@ -69,6 +69,7 @@ fn snapshot(nodes: Vec<GraphNode>, edges: Vec<GraphEdge>) -> SoftwareGraphSnapsh
         truncated: false,
         node_count: nodes.len(),
         edge_count: edges.len(),
+        provider_coverage: Default::default(),
         source_node_count: None,
         source_edge_count: None,
         failures: Vec::new(),

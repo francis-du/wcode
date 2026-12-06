@@ -268,6 +268,7 @@ impl CodeIndex {
             truncated: graph_truncated || files_failed > failures.len(),
             node_count,
             edge_count,
+            provider_coverage: Default::default(),
             source_node_count: None,
             source_edge_count: None,
             failures,

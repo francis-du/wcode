@@ -353,6 +353,44 @@ pub(super) fn syntactic_container_hint(
     node: Node<'_>,
     source: &str,
 ) -> Option<String> {
+    if language == LanguageId::Php {
+        // A namespace declares its own scope; it is not contained in itself.
+        if node.kind() == "namespace_definition" {
+            return None;
+        }
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "namespace_definition" {
+                return parent
+                    .child_by_field_name("name")
+                    .and_then(|name| syntax_path_text(language, name, source));
+            }
+            current = parent;
+        }
+        let mut cursor = current.walk();
+        return current
+            .named_children(&mut cursor)
+            .take_while(|candidate| candidate.start_byte() <= node.start_byte())
+            .filter(|candidate| candidate.kind() == "namespace_definition")
+            .last()
+            .and_then(|namespace| namespace.child_by_field_name("name"))
+            .and_then(|name| syntax_path_text(language, name, source));
+    }
+    if language == LanguageId::Go && node.kind() == "method_declaration" {
+        let receiver = node.child_by_field_name("receiver")?.named_child(0)?;
+        let receiver_type = receiver.child_by_field_name("type")?;
+        let name = source
+            .get(receiver_type.byte_range())?
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        return name
+            .trim_start_matches('*')
+            .split('[')
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+    }
     if language != LanguageId::Rust {
         return None;
     }
@@ -368,6 +406,236 @@ pub(super) fn syntactic_container_hint(
         ancestor = parent.parent();
     }
     None
+}
+
+// Call classification uses the actual callee node, never a display excerpt.
+// Unknown/dynamic receivers remain unresolved until a semantic provider can
+// establish their type. Import paths share this representation with calls.
+pub(super) fn syntax_reference_path(
+    language: LanguageId,
+    tag_node: Node<'_>,
+    name_node: Node<'_>,
+    source: &str,
+    kind: &str,
+) -> Option<String> {
+    let path = syntax_reference_target(language, tag_node, name_node, source, kind)?;
+    if matches!(kind, "call" | "send")
+        && parameter_shadows_reference(language, name_node, &path, source)
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn parameter_shadows_reference(
+    language: LanguageId,
+    node: Node<'_>,
+    path: &str,
+    source: &str,
+) -> bool {
+    if !matches!(
+        language,
+        LanguageId::Rust
+            | LanguageId::Go
+            | LanguageId::JavaScript
+            | LanguageId::TypeScript
+            | LanguageId::Tsx
+            | LanguageId::Python
+    ) || (language == LanguageId::Rust && path.contains("::"))
+    {
+        return false;
+    }
+    let name = path.split("::").next().unwrap_or(path);
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        for field in ["parameters", "parameter", "receiver"] {
+            if let Some(parameters) = current.child_by_field_name(field) {
+                if parameter_pattern_binds(parameters, name, source) {
+                    return true;
+                }
+            }
+        }
+        ancestor = current.parent();
+    }
+    false
+}
+
+fn parameter_pattern_binds(node: Node<'_>, name: &str, source: &str) -> bool {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            source.get(node.byte_range()) == Some(name)
+        }
+        "parameter"
+        | "required_parameter"
+        | "optional_parameter"
+        | "default_parameter"
+        | "typed_default_parameter" => node
+            .child_by_field_name("pattern")
+            .or_else(|| node.child_by_field_name("name"))
+            .is_some_and(|pattern| parameter_pattern_binds(pattern, name, source)),
+        "assignment_pattern" => node
+            .child_by_field_name("left")
+            .is_some_and(|pattern| parameter_pattern_binds(pattern, name, source)),
+        "pair_pattern" => node
+            .child_by_field_name("value")
+            .is_some_and(|pattern| parameter_pattern_binds(pattern, name, source)),
+        "rest_pattern"
+        | "rest_parameter"
+        | "mut_pattern"
+        | "reference_pattern"
+        | "typed_parameter"
+        | "list_splat_pattern"
+        | "dictionary_splat_pattern" => node
+            .named_child(0)
+            .is_some_and(|pattern| parameter_pattern_binds(pattern, name, source)),
+        "parameter_declaration" | "variadic_parameter_declaration" => {
+            let mut cursor = node.walk();
+            let found = node.named_children(&mut cursor).any(|child| {
+                child.kind() == "identifier" && source.get(child.byte_range()) == Some(name)
+            });
+            found
+        }
+        "formal_parameters" | "parameters" | "parameter_list" | "closure_parameters"
+        | "lambda_parameters" | "object_pattern" | "array_pattern" | "tuple_pattern"
+        | "slice_pattern" => {
+            let mut cursor = node.walk();
+            let found = node
+                .named_children(&mut cursor)
+                .any(|pattern| parameter_pattern_binds(pattern, name, source));
+            found
+        }
+        _ => false,
+    }
+}
+
+fn syntax_reference_target(
+    language: LanguageId,
+    tag_node: Node<'_>,
+    name_node: Node<'_>,
+    source: &str,
+    kind: &str,
+) -> Option<String> {
+    if kind == "import" {
+        return syntax_path_text(language, tag_node, source);
+    }
+    if !matches!(kind, "call" | "send") {
+        return None;
+    }
+    let mut current = name_node;
+    loop {
+        match current.kind() {
+            "member_call_expression" | "nullsafe_member_call_expression" => return None,
+            "scoped_call_expression" => {
+                let scope = current.child_by_field_name("scope")?;
+                let scope = syntax_path_text(language, scope, source)?;
+                let name = syntax_path_text(language, name_node, source)?;
+                return Some(format!("{scope}::{name}"));
+            }
+            "call_expression"
+            | "function_call_expression"
+            | "invocation_expression"
+            | "function_call" => {
+                let callee = current
+                    .child_by_field_name("function")
+                    .or_else(|| current.child_by_field_name("name"))?;
+                return syntax_callee_path(language, callee, source);
+            }
+            "method_invocation" | "call" => {
+                if let Some(function) = current.child_by_field_name("function") {
+                    return syntax_callee_path(language, function, source);
+                }
+                if current.child_by_field_name("object").is_some()
+                    || current.child_by_field_name("receiver").is_some()
+                {
+                    return None;
+                }
+                return syntax_path_text(language, name_node, source);
+            }
+            _ => {}
+        }
+        if current.id() == tag_node.id() {
+            break;
+        }
+        current = current.parent()?;
+    }
+    syntax_callee_path(language, name_node, source)
+}
+
+fn syntax_callee_path(language: LanguageId, node: Node<'_>, source: &str) -> Option<String> {
+    if matches!(node.kind(), "generic_function" | "template_function") {
+        let function = node
+            .child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("name"))?;
+        return syntax_callee_path(language, function, source);
+    }
+    if node.kind() == "member_expression"
+        && matches!(
+            language,
+            LanguageId::JavaScript | LanguageId::TypeScript | LanguageId::Tsx
+        )
+    {
+        let object = node.child_by_field_name("object")?;
+        let property = node.child_by_field_name("property")?;
+        if !matches!(object.kind(), "identifier" | "member_expression")
+            || property.kind() != "property_identifier"
+        {
+            return None;
+        }
+        let object = syntax_callee_path(language, object, source)?;
+        let property = syntax_path_text(language, property, source)?;
+        return Some(format!("{object}::{property}"));
+    }
+    if matches!(
+        node.kind(),
+        "member_expression"
+            | "field_expression"
+            | "selector_expression"
+            | "attribute"
+            | "member_access_expression"
+            | "pointer_expression"
+            | "field_access"
+            | "method_index_expression"
+            | "dot_index_expression"
+            | "variable_name"
+            | "dynamic_variable_name"
+    ) {
+        return None;
+    }
+    syntax_path_text(language, node, source)
+}
+
+pub(super) fn syntax_path_text(
+    language: LanguageId,
+    node: Node<'_>,
+    source: &str,
+) -> Option<String> {
+    if matches!(node.kind(), "variable_name" | "dynamic_variable_name") {
+        return None;
+    }
+    let mut path = source
+        .get(node.byte_range())?
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    if language == LanguageId::Php {
+        path = path.replace('\\', "::");
+    }
+    let absolute = language == LanguageId::Php && path.starts_with("::");
+    let path = path.trim_start_matches("::");
+    (!path.is_empty()
+        && path.split("::").all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+        }))
+    .then(|| {
+        if absolute {
+            format!("::{path}")
+        } else {
+            path.to_owned()
+        }
+    })
 }
 
 pub(super) fn node_range(node: Node<'_>) -> SourceRange {

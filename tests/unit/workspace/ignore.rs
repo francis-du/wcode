@@ -191,3 +191,56 @@ fn authority_state_walkers_hide_state_and_keep_legitimate_wcode_projects() {
     assert!(workspace.search(&marker, &state_relative, 100).is_err());
     assert!(workspace.list_files(&state_relative, 100).is_err());
 }
+
+#[test]
+fn source_scans_report_oversized_source_omissions_and_preserve_stamp_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("normal.rs"), "fn visible() {}\n").unwrap();
+    fs::File::create(dir.path().join("oversized.rs"))
+        .unwrap()
+        .set_len(MAX_READ_BYTES + 1)
+        .unwrap();
+    let workspace = Workspace::new(dir.path(), false, false).unwrap();
+
+    let (paths, truncated) = workspace.source_code_files(".", 100).unwrap();
+    assert_eq!(paths, vec!["normal.rs"]);
+    assert!(
+        truncated,
+        "omitted source must not be reported as a complete scan"
+    );
+
+    let (stamped, truncated) = workspace.source_files_with_stamps(".", 100).unwrap();
+    assert!(truncated);
+    assert_eq!(stamped.len(), 1);
+    assert_eq!(stamped[0].0, "normal.rs");
+
+    let (paths_only, truncated) = workspace.source_paths_with_stamps(".", 100).unwrap();
+    assert!(
+        !truncated,
+        "metadata-only scans can account for the large file"
+    );
+    assert_eq!(paths_only.len(), 2);
+    assert_eq!(paths_only[1].0, "oversized.rs");
+}
+
+#[test]
+fn source_code_scans_do_not_count_large_non_source_assets_as_missing_code() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("normal.rs"), "fn visible() {}\n").unwrap();
+    fs::File::create(dir.path().join("large-asset.bin"))
+        .unwrap()
+        .set_len(MAX_READ_BYTES + 1)
+        .unwrap();
+    let workspace = Workspace::new(dir.path(), false, false).unwrap();
+
+    let (paths, truncated) = workspace.source_code_files(".", 100).unwrap();
+    assert_eq!(paths, vec!["normal.rs"]);
+    assert!(!truncated);
+
+    let (all_readable, truncated) = workspace.source_files(".", 100).unwrap();
+    assert_eq!(all_readable, vec!["normal.rs"]);
+    assert!(
+        truncated,
+        "the unfiltered scan must disclose its omitted asset"
+    );
+}

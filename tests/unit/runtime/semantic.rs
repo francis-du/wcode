@@ -82,7 +82,7 @@ async fn semantic_navigation_degrades_to_cross_file_syntax_calls() {
     std::fs::write(root.path().join("target.rs"), "pub fn target() {}\n").unwrap();
     std::fs::write(
         root.path().join("caller.rs"),
-        "pub fn caller() {\n    target();\n}\n",
+        "use crate::target::target;\npub fn caller() {\n    target();\n}\n",
     )
     .unwrap();
     let workspace = crate::workspace::Workspace::new(root.path(), false, false).unwrap();
@@ -134,7 +134,7 @@ async fn semantic_navigation_prioritizes_source_matches_over_documentation_noise
     .unwrap();
     std::fs::write(
         root.path().join("z_domain/caller.rs"),
-        "pub fn invoke_target() {\n    target_feature();\n}\n",
+        "use crate::z_domain::target::target_feature;\npub fn invoke_target() {\n    target_feature();\n}\n",
     )
     .unwrap();
 
@@ -189,7 +189,7 @@ async fn semantic_navigation_recovers_calls_beyond_repo_map_file_cap() {
     .unwrap();
     std::fs::write(
         root.path().join("z_domain/caller.rs"),
-        "pub fn invoke_target() {\n    target_feature();\n}\n",
+        "use crate::z_domain::target::target_feature;\npub fn invoke_target() {\n    target_feature();\n}\n",
     )
     .unwrap();
     let workspace = crate::workspace::Workspace::new(root.path(), false, false).unwrap();

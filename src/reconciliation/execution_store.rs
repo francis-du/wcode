@@ -23,7 +23,10 @@ fn transaction_locks() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> {
 
 fn transaction_lock(workspace: &Workspace, plan_id: &str) -> Result<Arc<Mutex<()>>> {
     validate_plan_id(plan_id)?;
-    let key = execution_directory(workspace)?.join(format!(".transaction-{plan_id}"));
+    transaction_lock_at(execution_directory(workspace)?.join(format!(".transaction-{plan_id}")))
+}
+
+fn transaction_lock_at(key: PathBuf) -> Result<Arc<Mutex<()>>> {
     let mut locks = transaction_locks()
         .lock()
         .map_err(|_| anyhow::anyhow!("reconciliation execution transaction registry poisoned"))?;
@@ -86,6 +89,12 @@ pub(crate) fn persist(workspace: &Workspace, execution: &ReconciliationExecution
             directory.display()
         )
     })?;
+    // Different plan transactions share one admission/publication/pruning lock.
+    // Plan locks are always acquired first; this path never acquires a plan lock.
+    let lock = transaction_lock_at(directory.clone())?;
+    let _guard = lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("reconciliation execution store lock poisoned"))?;
     let digest = digest_bytes(&bytes);
     let path = directory.join(format!(
         "{:020}-{}-{}.json",
@@ -96,6 +105,9 @@ pub(crate) fn persist(workspace: &Workspace, execution: &ReconciliationExecution
     if path.exists() {
         return Ok(());
     }
+    let paths = execution_paths(&directory)?;
+    let victims = retention_victims(workspace, &paths, &execution.plan_id)?;
+    let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -103,25 +115,39 @@ pub(crate) fn persist(workspace: &Workspace, execution: &ReconciliationExecution
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path).with_context(|| {
-        format!(
-            "cannot create reconciliation execution snapshot {}",
-            path.display()
-        )
-    })?;
-    file.write_all(&bytes).with_context(|| {
-        format!(
-            "cannot write reconciliation execution snapshot {}",
-            path.display()
-        )
-    })?;
-    file.sync_all().with_context(|| {
-        format!(
-            "cannot sync reconciliation execution snapshot {}",
-            path.display()
-        )
-    })?;
-    prune_directory(&directory)?;
+    let written = (|| -> Result<()> {
+        let mut file = options
+            .open(&temporary)
+            .context("cannot create reconciliation execution temporary snapshot")?;
+        file.write_all(&bytes)
+            .context("cannot write reconciliation execution snapshot")?;
+        file.sync_all()
+            .context("cannot sync reconciliation execution snapshot")?;
+        // A reader can only observe the fully written immutable JSON file.
+        fs::hard_link(&temporary, &path)
+            .context("cannot publish reconciliation execution snapshot")?;
+        Ok(())
+    })();
+    let cleanup = fs::remove_file(&temporary);
+    written?;
+    if let Err(error) = cleanup {
+        let _ = fs::remove_file(&path);
+        return Err(error).context("cannot remove reconciliation execution temporary snapshot");
+    }
+    for victim in victims {
+        if let Err(error) = fs::remove_file(&victim) {
+            // Incoming-plan predecessors are removed last, oldest first. Until
+            // all removals succeed its previous latest state remains available.
+            let rollback = fs::remove_file(&path);
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot prune reconciliation execution snapshot {}; publication rollback: {:?}",
+                    victim.display(),
+                    rollback.err()
+                )
+            });
+        }
+    }
     Ok(())
 }
 
@@ -310,38 +336,107 @@ fn read_execution(path: &Path) -> Result<Option<ReconciliationExecution>> {
     Ok(Some(execution))
 }
 
-fn prune_directory(directory: &Path) -> Result<()> {
-    let paths = execution_paths(directory)?;
-    let excess = paths.len().saturating_sub(MAX_EXECUTION_SNAPSHOTS);
+fn retention_victims(
+    workspace: &Workspace,
+    paths: &[PathBuf],
+    incoming_plan_id: &str,
+) -> Result<Vec<PathBuf>> {
+    let excess = paths
+        .len()
+        .saturating_add(1)
+        .saturating_sub(MAX_EXECUTION_SNAPSHOTS);
     if excess == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    // Evicting every snapshot of a plan makes the next update recreate it with
-    // every task Pending, silently discarding recorded progress. Keep the
-    // newest snapshot of each plan: the distinct plan count is bounded far
-    // below MAX_EXECUTION_SNAPSHOTS, so the store still reaches its bound.
-    let mut seen = BTreeSet::new();
-    let mut newest_per_plan = BTreeSet::new();
-    for path in paths.iter().rev() {
-        let name = path.file_name().and_then(|name| name.to_str());
-        if let Some(plan_id) = name.and_then(execution_snapshot_plan_id) {
-            if seen.insert(plan_id) {
-                newest_per_plan.insert(path);
+    let mut groups: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
+    for path in paths {
+        match path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(execution_snapshot_plan_id)
+        {
+            Some(plan_id) => groups.entry(plan_id).or_default().push(path),
+            None => {
+                candidates.insert(path.clone());
             }
         }
     }
-    let mut removed = 0;
-    for path in paths.iter() {
-        if removed >= excess {
-            break;
+    let updating = groups.contains_key(incoming_plan_id);
+    // Reclaim superseded versions first. Only duplicate groups need decoding;
+    // updating a full store normally reads no other plan's execution at all.
+    for (plan_id, snapshots) in &groups {
+        if *plan_id == incoming_plan_id {
+            candidates.extend(snapshots.iter().map(|path| (*path).clone()));
+        } else if snapshots.len() > 1 {
+            let mut latest_valid = None;
+            for path in snapshots.iter().rev() {
+                if read_execution(path)?.is_some_and(|execution| execution.plan_id == *plan_id) {
+                    latest_valid = Some(*path);
+                    break;
+                }
+            }
+            candidates.extend(
+                snapshots
+                    .iter()
+                    .filter(|path| Some(**path) != latest_valid)
+                    .map(|path| (*path).clone()),
+            );
         }
-        if newest_per_plan.contains(path) {
-            continue;
-        }
-        let _ = fs::remove_file(path);
-        removed += 1;
     }
-    Ok(())
+    if candidates.len() < excess {
+        let mut referenced = crate::reconciliation_store::retained_plan_ids(workspace)?;
+        let current = crate::execution::stored_status(workspace)?;
+        if let Some(plan_id) = current
+            .pointer("/checkpoint/reconciliation_plan_id")
+            .and_then(|id| id.as_str())
+        {
+            referenced.insert(plan_id.to_owned());
+        }
+        for path in paths {
+            if candidates.contains(path) {
+                continue;
+            }
+            let Some(plan_id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(execution_snapshot_plan_id)
+            else {
+                continue;
+            };
+            if referenced.contains(plan_id) {
+                continue;
+            }
+            if read_execution(path)?.is_some_and(|execution| {
+                execution.plan_id == plan_id
+                    && execution
+                        .tasks
+                        .iter()
+                        .all(|run| run.status == ReconciliationRunStatus::Completed)
+            }) {
+                candidates.insert(path.clone());
+                if candidates.len() >= excess {
+                    break;
+                }
+            }
+        }
+    }
+    if candidates.len() < excess && !updating {
+        bail!("reconciliation execution snapshot capacity reached; finish or release retained plans before starting another");
+    }
+    // Legacy stores may already contain >1024 unfinished/referenced plans.
+    // Preserve those states and allow existing work to advance, without growth.
+    let mut victims = candidates.into_iter().take(excess).collect::<Vec<_>>();
+    victims.sort_by_key(|path| {
+        (
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(execution_snapshot_plan_id)
+                == Some(incoming_plan_id),
+            path.clone(),
+        )
+    });
+    Ok(victims)
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {

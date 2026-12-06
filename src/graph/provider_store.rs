@@ -1,6 +1,7 @@
 use crate::evidence_store::workspace_state_directory;
 use crate::graph::{
-    GraphEdge, GraphNode, GraphPrecision, GraphProviderImport, SoftwareGraphSnapshot,
+    GraphEdge, GraphNode, GraphPrecision, GraphProviderCoverage, GraphProviderImport,
+    SoftwareGraphSnapshot,
 };
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
@@ -53,6 +54,8 @@ pub struct GraphProviderSummary {
     pub nodes: usize,
     pub edges: usize,
     pub imported_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<GraphProviderCoverage>,
 }
 
 pub(crate) fn persist(
@@ -171,6 +174,7 @@ pub(crate) fn summaries(workspace: &Workspace) -> Result<Vec<GraphProviderSummar
         .into_iter()
         .map(|stored| GraphProviderSummary {
             freshness: freshness(workspace, &stored.import),
+            coverage: stored.import.coverage.clone(),
             provider: stored.import.provider,
             precision: stored.import.precision,
             revision: stored.import.revision,
@@ -187,6 +191,20 @@ pub(crate) fn freshness(
     workspace: &Workspace,
     import: &GraphProviderImport,
 ) -> GraphProviderFreshness {
+    if import.provider.starts_with("lsp:") {
+        let Some(coverage) = &import.coverage else {
+            return GraphProviderFreshness::Stale;
+        };
+        if coverage.input_scan_truncated
+            || !crate::semantic_provider::semantic_input_state(workspace, &coverage.scope, false)
+                .is_ok_and(|current| {
+                    !current.input_scan_truncated
+                        && current.input_fingerprint == coverage.input_fingerprint
+                })
+        {
+            return GraphProviderFreshness::Stale;
+        }
+    }
     let mut tracked = BTreeMap::<&str, &str>::new();
     for node in &import.nodes {
         let Some(path) = node
@@ -244,6 +262,10 @@ pub(crate) fn overlay_latest(
             continue;
         }
         overlayed = overlayed.saturating_add(1);
+        snapshot.provider_coverage.insert(
+            stored.import.provider.clone(),
+            stored.import.coverage.clone(),
+        );
         let provenance = stored.import.provenance();
         for node in &stored.import.nodes {
             if !snapshot.graph.nodes.contains_key(&node.id) {
@@ -297,7 +319,9 @@ pub(crate) fn capabilities() -> serde_json::Value {
         "max_provider_records": MAX_PROVIDER_RECORDS,
         "max_record_bytes": MAX_PROVIDER_RECORD_BYTES,
         "accepted_precision": ["semantic", "runtime", "deterministic", "heuristic"],
-        "freshness": "source_sha256-aware; stale first-party LSP imports are excluded from overlays"
+        "freshness": "workspace input set plus source_sha256; legacy or stale LSP imports are excluded",
+        "coverage": "per-scope bounded snapshot; missing legacy coverage is unknown",
+        "replacement": "latest snapshot per provider; scopes are not implicitly merged"
     })
 }
 

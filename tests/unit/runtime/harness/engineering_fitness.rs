@@ -1,5 +1,7 @@
 //! Model-free Engineering Fitness. Gold lives outside every evaluated workspace.
 //! Syntax evidence, source delivery and model task success are separate claims.
+#[path = "fitness/capability.rs"]
+mod capability;
 #[path = "fitness/challenges.rs"]
 mod challenges;
 #[path = "fitness/checks.rs"]

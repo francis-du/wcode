@@ -16,7 +16,7 @@ async fn change_symbol_impact_is_bound_to_the_selected_changed_symbol_and_snapsh
     .unwrap();
     fs::write(
         root.path().join("caller.rs"),
-        "fn caller() { original(); }\n",
+        "fn caller() { crate::original(); }\n",
     )
     .unwrap();
 

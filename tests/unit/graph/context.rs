@@ -43,7 +43,7 @@ fn syntax_call_navigation_exposes_bounded_cross_file_callers() {
     fs::write(root.path().join("target.rs"), "pub fn target() {}\n").unwrap();
     fs::write(
         root.path().join("caller.rs"),
-        "pub fn caller() {\n    target();\n}\n",
+        "use crate::target::target;\npub fn caller() {\n    target();\n}\n",
     )
     .unwrap();
     let workspace = Workspace::new(root.path(), false, false).unwrap();

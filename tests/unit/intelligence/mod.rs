@@ -59,6 +59,7 @@ fn observatory_file_snapshot(
         truncated: false,
         node_count: graph.nodes.len(),
         edge_count: 0,
+        provider_coverage: Default::default(),
         source_node_count: None,
         source_edge_count: None,
         failures: Vec::new(),
@@ -295,6 +296,7 @@ fn software_context_uses_token_scoring_and_real_budget_caps() {
             provider: "fixture-lsp".into(),
             precision: GraphPrecision::Semantic,
             revision: "sha256:fixture-graph-context".into(),
+            coverage: None,
             nodes: vec![
                 crate::graph::GraphImportNode {
                     id: "semantic:workspace-command-guard".into(),
@@ -514,6 +516,7 @@ fn transitive_call_impact_walks_reverse_callers() {
         truncated: false,
         node_count: 2,
         edge_count: 1,
+        provider_coverage: Default::default(),
         source_node_count: None,
         source_edge_count: None,
         failures: vec![],

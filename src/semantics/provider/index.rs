@@ -8,8 +8,9 @@ pub(super) async fn build_provider_import(
     executable: &Path,
     files: &[PreparedSemanticSource],
     max_symbols: usize,
-    revision: String,
+    input: (String, GraphProviderCoverage),
 ) -> Result<(GraphProviderImport, SemanticProviderRun, bool)> {
+    let (revision, mut coverage) = input;
     let handle = sessions.handle(workspace, provider, executable)?;
     handle.ensure_started(workspace, provider).await?;
     let mut guard = handle.lock().await;
@@ -45,16 +46,28 @@ pub(super) async fn build_provider_import(
         .collect::<HashMap<_, _>>();
     let mut document_uris = Vec::<String>::with_capacity(files.len());
     let mut symbol_positions = Vec::new();
-    let mut truncated = false;
+    coverage.call_hierarchy = call_hierarchy;
+    coverage.implementation_resolution = implementation_resolution;
 
     for prepared in files {
         if nodes.len() >= max_symbols {
-            truncated = true;
+            coverage::mark_truncated(&mut coverage, "symbol_limit");
             break;
         }
         let source = &prepared.source;
         let language = prepared.language;
-        let (uri, _) = session.sync_document(workspace, source, language).await?;
+        let (uri, _) = match session.sync_document(workspace, source, language).await {
+            Ok(result) => result,
+            Err(_) => {
+                coverage.files_failed += 1;
+                coverage::failure(
+                    &mut coverage,
+                    &source.path,
+                    "document synchronization failed",
+                );
+                continue;
+            }
+        };
         let uri_index = document_uris.len();
         let result = match session
             .request(
@@ -64,13 +77,38 @@ pub(super) async fn build_provider_import(
             .await
         {
             Ok(value) => value,
-            Err(_) => continue,
+            Err(_) => {
+                coverage.files_failed += 1;
+                coverage.document_symbol_queries_failed += 1;
+                coverage::failure(&mut coverage, &source.path, "documentSymbol request failed");
+                continue;
+            }
         };
+        if !result.is_null() && !result.is_array() {
+            coverage.files_failed += 1;
+            coverage.document_symbol_queries_failed += 1;
+            coverage::failure(
+                &mut coverage,
+                &source.path,
+                "documentSymbol returned an invalid result",
+            );
+            continue;
+        }
         let mut symbols = Vec::new();
-        flatten_document_symbols(&result, &source.path, None, &mut symbols);
+        if flatten_document_symbols(&result, &source.path, None, &mut symbols) > 0 {
+            coverage.files_failed += 1;
+            coverage.document_symbol_queries_failed += 1;
+            coverage::failure(
+                &mut coverage,
+                &source.path,
+                "documentSymbol omitted malformed symbols",
+            );
+        } else {
+            coverage.files_indexed += 1;
+        }
         for symbol in symbols {
             if nodes.len() >= max_symbols {
-                truncated = true;
+                coverage::mark_truncated(&mut coverage, "symbol_limit");
                 break;
             }
             let id = semantic_node_id(
@@ -102,6 +140,28 @@ pub(super) async fn build_provider_import(
         document_uris.push(uri);
     }
 
+    coverage.call_candidates = symbol_positions
+        .iter()
+        .filter(|(_, _, _, _, kind)| call_hierarchy_candidate(*kind))
+        .count();
+    coverage.implementation_candidates = symbol_positions
+        .iter()
+        .filter(|(_, _, _, _, kind)| implementation_candidate(*kind))
+        .count();
+    if coverage.call_candidates > MAX_PROVIDER_RELATION_SYMBOLS.min(max_symbols) && call_hierarchy {
+        coverage::mark_truncated(&mut coverage, "call_candidate_limit");
+    }
+    if coverage.implementation_candidates > MAX_PROVIDER_RELATION_SYMBOLS.min(max_symbols)
+        && implementation_resolution
+    {
+        coverage::mark_truncated(&mut coverage, "implementation_candidate_limit");
+    }
+    if !call_hierarchy && coverage.call_candidates > 0 {
+        coverage.unsupported.push("call_hierarchy".to_owned());
+    }
+    if !implementation_resolution && coverage.implementation_candidates > 0 {
+        coverage.unsupported.push("implementations".to_owned());
+    }
     if call_hierarchy {
         for (from_id, uri_index, line, character, _) in symbol_positions
             .iter()
@@ -109,10 +169,17 @@ pub(super) async fn build_provider_import(
             .take(MAX_PROVIDER_RELATION_SYMBOLS.min(max_symbols))
         {
             if edges.len() >= MAX_PROVIDER_EDGES {
-                truncated = true;
+                coverage::mark_truncated(&mut coverage, "edge_limit");
                 break;
             }
             let uri = &document_uris[*uri_index];
+            let source_path = nodes
+                .get(from_id)
+                .and_then(|node| node.attributes.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_owned();
+            coverage.call_queries += 1;
             let prepared = match session
                 .request(
                     "textDocument/prepareCallHierarchy",
@@ -124,32 +191,107 @@ pub(super) async fn build_provider_import(
                 .await
             {
                 Ok(value) => value,
-                Err(_) => continue,
+                Err(_) => {
+                    coverage.call_queries_failed += 1;
+                    coverage.call_prepare_queries_failed += 1;
+                    coverage::failure(
+                        &mut coverage,
+                        &source_path,
+                        "prepareCallHierarchy request failed",
+                    );
+                    continue;
+                }
             };
-            let Some(item) = prepared.as_array().and_then(|items| items.first()).cloned() else {
+            if prepared.is_null() || prepared.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let Some(item) = prepared
+                .as_array()
+                .filter(|items| items.len() == 1)
+                .and_then(|items| items.first())
+                .cloned()
+            else {
+                coverage.call_queries_failed += 1;
+                coverage.call_prepare_queries_failed += 1;
+                coverage::failure(
+                    &mut coverage,
+                    &source_path,
+                    "prepareCallHierarchy returned ambiguous or invalid items",
+                );
                 continue;
             };
+            match call_hierarchy_node(workspace, provider.id, &item, &mut source_sha_by_path) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    coverage.relation_targets_excluded += 1;
+                    continue;
+                }
+                Err(_) => {
+                    coverage.call_queries_failed += 1;
+                    coverage.call_prepare_queries_failed += 1;
+                    coverage.relation_targets_failed += 1;
+                    coverage::failure(
+                        &mut coverage,
+                        &source_path,
+                        "prepareCallHierarchy returned malformed or unreadable item",
+                    );
+                    continue;
+                }
+            }
             let outgoing = match session
                 .request("callHierarchy/outgoingCalls", json!({"item":item}))
                 .await
             {
                 Ok(value) => value,
-                Err(_) => continue,
+                Err(_) => {
+                    coverage.call_queries_failed += 1;
+                    coverage.call_outgoing_queries_failed += 1;
+                    coverage::failure(&mut coverage, &source_path, "outgoingCalls request failed");
+                    continue;
+                }
             };
+            if !outgoing.is_null() && !outgoing.is_array() {
+                coverage.call_queries_failed += 1;
+                coverage.call_outgoing_queries_failed += 1;
+                coverage::failure(
+                    &mut coverage,
+                    &source_path,
+                    "outgoingCalls returned an invalid result",
+                );
+                continue;
+            }
+            let failed_before = coverage.relation_targets_failed;
             for call in outgoing.as_array().into_iter().flatten() {
                 if edges.len() >= MAX_PROVIDER_EDGES {
-                    truncated = true;
+                    coverage::mark_truncated(&mut coverage, "edge_limit");
                     break;
                 }
-                let Some(target) = call.get("to") else {
-                    continue;
-                };
-                let Some(target_node) =
-                    call_hierarchy_node(workspace, provider.id, target, &mut source_sha_by_path)
-                else {
-                    continue;
+                let target_node = match call
+                    .get("to")
+                    .ok_or_else(|| anyhow!("missing outgoing call target"))
+                    .and_then(|target| {
+                        call_hierarchy_node(workspace, provider.id, target, &mut source_sha_by_path)
+                    }) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => {
+                        coverage.relation_targets_excluded += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        coverage.relation_targets_failed += 1;
+                        coverage::failure(
+                            &mut coverage,
+                            &source_path,
+                            "outgoingCalls omitted malformed or unreadable target",
+                        );
+                        continue;
+                    }
                 };
                 let to_id = target_node.id.clone();
+                if !nodes.contains_key(&to_id) && nodes.len() >= max_symbols {
+                    coverage::mark_truncated(&mut coverage, "symbol_limit");
+                    continue;
+                }
                 if let Some(location) = graph_import_node_location(&target_node) {
                     node_by_location
                         .entry(location)
@@ -166,6 +308,10 @@ pub(super) async fn build_provider_import(
                     });
                 }
             }
+            if coverage.relation_targets_failed > failed_before {
+                coverage.call_queries_failed += 1;
+                coverage.call_outgoing_queries_failed += 1;
+            }
         }
     }
 
@@ -176,13 +322,20 @@ pub(super) async fn build_provider_import(
             .take(MAX_PROVIDER_RELATION_SYMBOLS.min(max_symbols))
         {
             if edges.len() >= MAX_PROVIDER_EDGES {
-                truncated = true;
+                coverage::mark_truncated(&mut coverage, "edge_limit");
                 break;
             }
             let Some(interface) = nodes.get(interface_id).cloned() else {
                 continue;
             };
             let uri = &document_uris[*uri_index];
+            let source_path = interface
+                .attributes
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_owned();
+            coverage.implementation_queries += 1;
             let implementations = match session
                 .request(
                     "textDocument/implementation",
@@ -194,13 +347,37 @@ pub(super) async fn build_provider_import(
                 .await
             {
                 Ok(value) => value,
-                Err(_) => continue,
+                Err(_) => {
+                    coverage.implementation_queries_failed += 1;
+                    coverage::failure(&mut coverage, &source_path, "implementation request failed");
+                    continue;
+                }
             };
-            for (path, target_line, target_character) in
-                implementation_locations(workspace, &implementations)
-            {
+            let resolved = match implementation_locations(workspace, &implementations) {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    coverage.implementation_queries_failed += 1;
+                    coverage::failure(
+                        &mut coverage,
+                        &source_path,
+                        "implementation returned an invalid result",
+                    );
+                    continue;
+                }
+            };
+            let failed_before = coverage.relation_targets_failed;
+            coverage.relation_targets_excluded += resolved.excluded;
+            coverage.relation_targets_failed += resolved.invalid;
+            if resolved.invalid > 0 {
+                coverage::failure(
+                    &mut coverage,
+                    &source_path,
+                    "implementation omitted malformed or unreadable targets",
+                );
+            }
+            for (path, target_line, target_character) in resolved.locations {
                 if edges.len() >= MAX_PROVIDER_EDGES {
-                    truncated = true;
+                    coverage::mark_truncated(&mut coverage, "edge_limit");
                     break;
                 }
                 let existing_target = node_by_location
@@ -216,6 +393,10 @@ pub(super) async fn build_provider_import(
                     )
                 });
                 if !nodes.contains_key(&target_id) {
+                    if nodes.len() >= max_symbols {
+                        coverage::mark_truncated(&mut coverage, "symbol_limit");
+                        continue;
+                    }
                     let source_sha256 = source_sha_by_path
                         .entry(path.clone())
                         .or_insert_with(|| {
@@ -225,11 +406,18 @@ pub(super) async fn build_provider_import(
                                 .map(|source| source.sha256)
                         })
                         .clone();
+                    let Some(source_sha256) = source_sha256 else {
+                        coverage.relation_targets_failed += 1;
+                        coverage::failure(
+                            &mut coverage,
+                            &source_path,
+                            "implementation target source is unreadable",
+                        );
+                        continue;
+                    };
                     let mut attributes = BTreeMap::new();
                     attributes.insert("path".into(), json!(path));
-                    if let Some(source_sha256) = source_sha256 {
-                        attributes.insert("source_sha256".into(), json!(source_sha256));
-                    }
+                    attributes.insert("source_sha256".into(), json!(source_sha256));
                     attributes.insert("name".into(), json!(interface.label));
                     attributes.insert("qualified_name".into(), json!(interface.label));
                     attributes.insert("line".into(), json!(target_line + 1));
@@ -262,16 +450,31 @@ pub(super) async fn build_provider_import(
                     });
                 }
             }
+            if coverage.relation_targets_failed > failed_before {
+                coverage.implementation_queries_failed += 1;
+            }
         }
     }
 
     if nodes.is_empty() {
-        bail!("LSP server returned no semantic document symbols");
+        bail!(
+            "LSP server returned no semantic document symbols ({} files indexed, {} failed)",
+            coverage.files_indexed,
+            coverage.files_failed
+        );
     }
+    if coverage::input_state(workspace, &coverage.scope, false)?.input_fingerprint
+        != coverage.input_fingerprint
+    {
+        bail!("workspace inputs changed during LSP indexing; retry the request");
+    }
+    coverage::finish(&mut coverage);
+    let truncated = coverage.truncated;
     let import = GraphProviderImport {
         provider: format!("lsp:{}", provider.id),
         precision: GraphPrecision::Semantic,
         revision: revision.clone(),
+        coverage: Some(coverage.clone()),
         nodes: nodes.into_values().collect(),
         edges,
     };
@@ -285,13 +488,14 @@ pub(super) async fn build_provider_import(
     let run = SemanticProviderRun {
         provider: import.provider.clone(),
         languages,
-        files: files.len(),
+        files: coverage.files_indexed,
         nodes: import.nodes.len(),
         edges: import.edges.len(),
         call_hierarchy,
         implementation_resolution,
         cached: false,
         revision,
+        coverage,
     };
     Ok((import, run, truncated))
 }
